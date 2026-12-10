@@ -70,8 +70,8 @@ impl Rotation {
         }
     }
 
-    /// Quarter turns clockwise.
-    fn quarters(self) -> u8 {
+    /// Quarter turns clockwise, 0 to 3.
+    pub fn quarters(self) -> u8 {
         match self {
             Rotation::None => 0,
             Rotation::Clockwise => 1,
@@ -80,7 +80,8 @@ impl Rotation {
         }
     }
 
-    fn of_quarters(quarters: u8) -> Self {
+    /// `quarters` quarter turns clockwise (whole turns dropped).
+    pub fn of_quarters(quarters: u8) -> Self {
         Self::ALL[usize::from(quarters % 4)]
     }
 
@@ -279,6 +280,9 @@ mod tests {
             Rotation::HalfTurn
         );
         assert_eq!(Rotation::Clockwise.inverse(), Rotation::CounterClockwise);
+        for r in Rotation::ALL {
+            assert_eq!(Rotation::of_quarters(r.quarters()), r);
+        }
     }
 
     /// Every pixel of a small window lands on its own pixel of the panel,

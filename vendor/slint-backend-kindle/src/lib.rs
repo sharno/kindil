@@ -278,18 +278,14 @@ pub fn install(font_data: &[u8]) -> Result<KindleBackend, slint::PlatformError> 
     })
 }
 
-/// A rotation as the atomic the event loop reads it from: its place in
-/// [`Rotation::ALL`].
+/// A rotation as the atomic the event loop reads it from: its quarter
+/// turns.
 fn store_rotation(atomic: &AtomicU8, rotation: Rotation) {
-    let index = Rotation::ALL
-        .iter()
-        .position(|&r| r == rotation)
-        .unwrap_or(0);
-    atomic.store(index as u8, Ordering::Relaxed);
+    atomic.store(rotation.quarters(), Ordering::Relaxed);
 }
 
 pub(crate) fn load_rotation(atomic: &AtomicU8) -> Rotation {
-    Rotation::ALL[usize::from(atomic.load(Ordering::Relaxed)) % Rotation::ALL.len()]
+    Rotation::of_quarters(atomic.load(Ordering::Relaxed))
 }
 
 /// Blocks until the e-ink controller has finished the last update sent to

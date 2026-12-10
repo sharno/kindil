@@ -1508,7 +1508,9 @@ component SectionRows {
             title: "Display";
             summary: (Kindil.dashboard == DashboardKind.miqat ? "Prayer times" : "Clock")
                 + (Kindil.brightness >= 0 ? " · light " + Kindil.brightness + "%" : "")
-                + (Kindil.landscape ? " · landscape" : "");
+                + (Kindil.orientation == ScreenOrientation.landscape-left ? " · turned left"
+                    : Kindil.orientation == ScreenOrientation.landscape-right ? " · turned right"
+                    : Kindil.orientation == ScreenOrientation.portrait-flipped ? " · upside down" : "");
             target: Page.display;
         }
         if root.first: Divider { }
