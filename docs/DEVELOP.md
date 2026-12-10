@@ -108,6 +108,8 @@ someone nearby to press the power button, or must end on their own first.
 | `maintenance.rs` | Doze's maintenance window every 2 hours, and staying awake while an SSH session is open (`/proc/net/tcp`) |
 | `prayer.rs` | Settings → Prayer times: the methods and Asr schools with today's times, edited into `miqat.toml` |
 | `ghosting.rs` | When to flash the panel |
+| `orientation.rs` | Which way up the Kindle is held: the window's turn and size (Settings → Display) |
+| `crates/rotation` | The window's turn on the panel, one pure map for the display and touch, shared with the backend |
 | `launcher.rs` | Writes out the launcher kindil carries, once it has run two minutes |
 | `vendor/slint-backend-kindle` | Display/touch backend, patched for full refresh |
 | `sshd/` | kindil-sshd, its own small crate: keys-only SSH server (exec, shells on a pty) |
@@ -284,7 +286,9 @@ SSH over USB, 4123 the emulator's SSH over Wi-Fi, 4124 kindil's SSH server
 over Wi-Fi (`KINDIL_EMULATOR_SSH_PORT` moves all three). After the guest
 reboots itself (Settings → Power → Restart), `cargo xtask emulate boot`
 takes barebox through the boot again. `test` leaves its screenshots in
-`dist/emulator/`.
+`dist/emulator/`; on the way it turns the screen to landscape and back by
+taps on the emulated touchscreen (`turned.png` is the framebuffer, so
+sideways).
 
 What it doesn't cover, of what kindil touches:
 

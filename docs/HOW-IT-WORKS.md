@@ -38,7 +38,9 @@ against them: see [Formal models](DEVELOP.md#formal-models).
 - **Settings**: an index of sections, each row showing what it is set to now,
   and each section a page that fits on screen (a page swap is one e-ink
   refresh; scrolling redraws on every move):
-  - **Display**: home screen, front light, a "clean screen" flash.
+  - **Display**: home screen, front light, a "clean screen" flash, and
+    which way up the Kindle is held (upright, turned left, turned right,
+    upside down; see [Screen orientation](#screen-orientation)).
   - **Prayer times**: the calculation method and the Asr school, each choice
     with today's times for the configured location so it can be matched to
     a mosque's timetable (the one page that scrolls: twelve methods). The
@@ -277,6 +279,57 @@ against them: see [Formal models](DEVELOP.md#formal-models).
   (on the first frame after a fetch once 20 updates have gone by, which
   dozing is an online wake's; on any full redraw after 40 without one; a
   minute tick never flashes), to clear ghosting.
+
+## Screen orientation
+
+**Settings → Display → Hold the Kindle** turns everything kindil shows:
+upright (Amazon's way), on its side turned left (the power button and USB
+port on the right) or right (on the left), or upside down. It applies at
+once, without a restart, and is kept in `prefs.toml` (`orientation`, a key
+older kindils skip after a rollback, so they start upright). The PW1 has no
+accelerometer: it is a choice, not a sensor.
+
+- **On its side** the window is 1024 × 758. Pages lay out across it: the
+  Settings index and its longer sections in two columns, the reader with
+  longer, fewer lines (the book re-paginates and keeps its place). The
+  prayer dashboard has a layout of its own, not the portrait one squeezed:
+  the clock, dates and next prayer across the top with the countdown large
+  on the right, the six prayers down the left, the hourly forecast, the
+  current weather and tomorrow (or the radar) on the right, the rain line
+  across the foot.
+- **Dozing** still redraws only the dashboard's header each minute: its
+  header is a strip of whole rows in both layouts (282 rows upright, 212 on
+  its side), and turned, that strip is a column of the panel, which goes to
+  the panel as a partial update on its own. A body rendered for one layout
+  is never kept for another (Miqat's body key holds its page).
+- **How it turns**: kindil draws its window turned, in software: Slint's
+  renderer writes the turned pixels straight into the framebuffer, and the
+  rectangle it reports changed is already the panel's, which kindil sends
+  to the EPDC as it always does. Touches come back through the inverse of
+  the same map (`crates/rotation`, shared by the display and touch and
+  tested against what the renderer draws). The framebuffer itself stays
+  upright. Its driver can rotate (`FBIOPUT_VSCREENINFO` with `rotate`), but
+  on this kernel that is the wrong tool:
+  - It is a setting of the whole system that outlives kindil: a crash or a
+    kill would hand Amazon's X server a framebuffer turned under it, which
+    it doesn't expect (FBInk's notes: X on FW 5.x "will *not* like you
+    rotating the fb from under its feet"), and the launcher would have to
+    put it back.
+  - It changes the framebuffer's geometry: `xres`/`yres` swap and the
+    stride follows (`xres_virtual = ALIGN(xres, 32)`: 768 bytes a row
+    upright, 1024 on its side), so the mapping must be made again.
+  - Every update then goes through the PxP to be rotated, which needs 8 × 8
+    aligned regions (`mxc_epdc_fb.c`: "rotation always requires 8-pixel
+    width & height alignment, per PxP limitations"), so a partial update
+    grows and costs more each tick.
+  - KOReader rotates in software on every Kindle (its hardware rotation is
+    opt-in per device, and no Kindle opts in). FBInk draws in the
+    framebuffer's own layout on Kindles; its `fbdepth` tool can rotate it,
+    and warns about X as above.
+
+  The renderer writes the turned pixels where they go, with no extra copy,
+  and the updates, their waveforms and the wait for an update (by marker,
+  `0x4004462f`) are the same as upright.
 
 ## Updates
 
