@@ -119,23 +119,19 @@ fn preview(cli: &Cli, dir: &std::path::Path) -> anyhow::Result<()> {
         config,
         host: Arc::new(Simulated::default()),
         panel: Panel::Lcd,
+        rotate: kindil::preview::rotator(),
         presented: None,
         execution: Execution::Inline,
         touches: Touches::default(),
         now: chrono::Utc::now,
     })?;
     app.refresh_now();
-    let rain = if miqat_config.is_file() {
-        let miqat = miqat::config::Config::load(&miqat_config)?;
-        let noon = chrono::DateTime::from_timestamp(1_794_398_400, 0)
-            .ok_or_else(|| anyhow::anyhow!("fixture instant"))?;
-        app.set_miqat(kindil::dashboards::preview(&miqat, noon)?);
-        Some(kindil::dashboards::preview_rain(&miqat, noon)?)
-    } else {
-        None
-    };
+    let miqat = miqat_config
+        .is_file()
+        .then(|| miqat::config::Config::load(&miqat_config))
+        .transpose()?;
     app.window.show()?;
-    kindil::preview::screens(&app, &window, dir, rain)?;
+    kindil::preview::screens(&app, &window, dir, miqat.as_ref())?;
     println!("previews: {}", dir.display());
     Ok(())
 }
@@ -147,6 +143,8 @@ fn desktop(cli: &Cli) -> anyhow::Result<()> {
         config,
         host: Arc::new(Simulated::default()),
         panel: Panel::Lcd,
+        // A desktop window only takes the turned size.
+        rotate: std::rc::Rc::new(|_| {}),
         presented: None,
         execution: Execution::Background,
         touches: Touches::default(),
@@ -174,6 +172,7 @@ fn kindle(cli: &Cli) -> anyhow::Result<Exit> {
             full_refresh: backend.full_refresh_flag(),
             motion: backend.motion_flag(),
         },
+        rotate: std::rc::Rc::new(backend.rotator()),
         presented: Some(Presented {
             updates: Arc::new(slint_backend_kindle::updates_sent),
             wait_idle: slint_backend_kindle::wait_for_panel,

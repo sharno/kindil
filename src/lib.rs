@@ -25,6 +25,7 @@ pub mod logging;
 pub mod maintenance;
 pub mod net;
 pub mod networks;
+pub mod orientation;
 pub mod perms;
 pub mod pmic;
 pub mod pmk;

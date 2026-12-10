@@ -89,6 +89,9 @@ pub struct Prefs {
     /// The front light level last chosen; the light comes back to it when
     /// kindil starts, after a reboot too. None until one is chosen.
     pub light: Option<crate::host::Brightness>,
+    /// Which way up the Kindle is held. A key older kindils skip (a
+    /// rollback reads the rest), and back to portrait if they save.
+    pub orientation: crate::orientation::Orientation,
     /// Keyed by file name inside the books directory.
     pub positions: BTreeMap<String, Progress>,
 }

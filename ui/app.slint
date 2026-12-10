@@ -1,6 +1,7 @@
 // kindil · قنديل — one window for the dashboard, library, reader and settings.
 //
-// Designed for a 758×1024, 16-level e-ink panel driven by touch:
+// Designed for a 758×1024, 16-level e-ink panel driven by touch, held upright
+// or on its side (1024×758; the window turns, the panel doesn't):
 // - black on white, a few solid grays, no animation or translucency (each frame
 //   costs a panel update, and dithered grays look dirty);
 // - every tap target is at least 64 px tall, row targets span the full width;
@@ -15,6 +16,8 @@ import "../crates/miqat/assets/fonts/IBMPlexSansArabic-Bold.ttf";
 /// Settings is an index; display through about are its sections.
 export enum Page { dashboard, library, reader, settings, display, prayer, location, place-search, coordinates, wifi, remote, power, updates, about, networks }
 export enum DashboardKind { miqat, clock }
+/// Which way up the Kindle is held: on its side, the window is 1024×758.
+export enum ScreenOrientation { portrait, landscape-left, landscape-right, portrait-flipped }
 /// A setting's switch. `unavailable` covers "not installed" and "no hardware".
 export enum Switch { off, on, unavailable }
 /// Start at boot; `unavailable` until the boot job is installed.
@@ -93,6 +96,10 @@ export global Kindil {
     /// Settings → Location or one of its pages.
     out property <bool> in-location: page == Page.location || page == Page.place-search || page == Page.coordinates;
     in-out property <DashboardKind> dashboard: DashboardKind.miqat;
+    in property <ScreenOrientation> orientation: ScreenOrientation.portrait;
+    /// The window is on its side: pages lay out across rather than down.
+    out property <bool> landscape: orientation == ScreenOrientation.landscape-left
+        || orientation == ScreenOrientation.landscape-right;
     /// The tab bar over the prayer dashboard; other pages always show it.
     in-out property <bool> chrome-visible: false;
     /// The quick panel (front light, text size) dropped down from the status row.
@@ -167,6 +174,7 @@ export global Kindil {
     callback ignore-ssh-keys();
     callback navigated(Page);
     callback choose-dashboard(DashboardKind);
+    callback choose-orientation(ScreenOrientation);
     callback open-book(int);
     callback rename-book(int, string);
     callback trash-book(int);
@@ -1431,6 +1439,20 @@ component SubHeader {
     }
 }
 
+/// A Settings section's two halves side by side, on its side: where one
+/// under the other wouldn't fit 758 rows.
+component Halves inherits HorizontalLayout {
+    spacing: 44px;
+}
+
+/// One of [`Halves`]: its groups from the top, half the width whatever
+/// they would prefer.
+component Half inherits VerticalLayout {
+    alignment: start;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+}
+
 /// One Settings section: a page with a back arrow, scrolling only if it must.
 component SectionPage {
     in property <string> title;
@@ -1474,101 +1496,168 @@ component SectionRow {
 
 /// Settings is an index of sections, each its own page: a page swap is one
 /// e-ink refresh, while scrolling a long list redraws on every move.
-component SettingsPage {
+/// Half of the Settings index: its first four sections, or its last four.
+component SectionRows {
+    in property <bool> first;
     pure function said(state: Switch) -> string {
         state == Switch.on ? "on" : state == Switch.off ? "off" : "not installed"
     }
     VerticalLayout {
+        alignment: start;
+        if root.first: SectionRow {
+            title: "Display";
+            summary: (Kindil.dashboard == DashboardKind.miqat ? "Prayer times" : "Clock")
+                + (Kindil.brightness >= 0 ? " · light " + Kindil.brightness + "%" : "")
+                + (Kindil.landscape ? " · landscape" : "");
+            target: Page.display;
+        }
+        if root.first: Divider { }
+        if root.first: SectionRow {
+            title: "Prayer times";
+            summary: Kindil.prayer-error != "" ? "Can't read miqat.toml" : Kindil.prayer-summary;
+            target: Page.prayer;
+        }
+        if root.first: Divider { }
+        if root.first: SectionRow {
+            title: "Location";
+            summary: Kindil.location-error != "" ? "Can't read miqat.toml"
+                : Kindil.location-title + " · " + Kindil.location-zone;
+            target: Page.location;
+        }
+        if root.first: Divider { }
+        if root.first: SectionRow { title: "Wi-Fi"; summary: Kindil.wifi-detail; target: Page.wifi; }
+        if !root.first: SectionRow {
+            title: "Remote access";
+            summary: "SSH " + root.said(Kindil.ssh) + " · Syncthing " + root.said(Kindil.sync);
+            target: Page.remote;
+        }
+        if !root.first: Divider { }
+        if !root.first: SectionRow {
+            title: "Power";
+            summary: "Sleep when idle: " + Kindil.sleep-choices[Kindil.auto-sleep];
+            target: Page.power;
+        }
+        if !root.first: Divider { }
+        if !root.first: SectionRow { title: "Updates"; summary: Kindil.update-status; target: Page.updates; }
+        if !root.first: Divider { }
+        if !root.first: SectionRow { title: "About"; summary: "kindil " + Kindil.version + " · battery " + Kindil.battery-label; target: Page.about; }
+    }
+}
+
+/// Settings is an index of sections, each its own page: a page swap is one
+/// e-ink refresh, while scrolling a long list redraws on every move. Down
+/// the page upright; in two columns on its side, where eight rows don't fit.
+component SettingsPage {
+    VerticalLayout {
         PageHeader { title: "Settings"; trailing: Kindil.version; }
-        VerticalLayout {
+        if !Kindil.landscape: VerticalLayout {
             vertical-stretch: 1;
             alignment: start;
             padding-left: Theme.gutter;
             padding-right: Theme.gutter;
-            SectionRow {
-                title: "Display";
-                summary: (Kindil.dashboard == DashboardKind.miqat ? "Prayer times" : "Clock")
-                    + (Kindil.brightness >= 0 ? " · light " + Kindil.brightness + "%" : "");
-                target: Page.display;
+            SectionRows { first: true; }
+            Divider { }
+            SectionRows { first: false; }
+        }
+        if Kindil.landscape: HorizontalLayout {
+            vertical-stretch: 1;
+            padding-left: Theme.gutter;
+            padding-right: Theme.gutter;
+            spacing: 48px;
+            SectionRows { first: true; horizontal-stretch: 1; }
+            SectionRows { first: false; horizontal-stretch: 1; }
+        }
+    }
+}
+
+component HomeScreenGroup inherits Group {
+    title: "HOME SCREEN";
+    Rectangle {
+        height: 72px;
+        border-radius: Theme.radius;
+        border-width: 2px;
+        border-color: Theme.ink;
+        HorizontalLayout {
+            padding: 6px;
+            spacing: 6px;
+            Segment {
+                text: "Prayer times";
+                selected: Kindil.dashboard == DashboardKind.miqat;
+                clicked => { Kindil.choose-dashboard(DashboardKind.miqat); }
             }
-            Divider { }
-            SectionRow {
-                title: "Prayer times";
-                summary: Kindil.prayer-error != "" ? "Can't read miqat.toml" : Kindil.prayer-summary;
-                target: Page.prayer;
+            Segment {
+                text: "Clock";
+                selected: Kindil.dashboard == DashboardKind.clock;
+                clicked => { Kindil.choose-dashboard(DashboardKind.clock); }
             }
-            Divider { }
-            SectionRow {
-                title: "Location";
-                summary: Kindil.location-error != "" ? "Can't read miqat.toml"
-                    : Kindil.location-title + " · " + Kindil.location-zone;
-                target: Page.location;
+        }
+    }
+}
+
+/// Which way up the Kindle is held: applies at once.
+component OrientationGroup inherits Group {
+    title: "HOLD THE KINDLE";
+    Rectangle {
+        height: 72px;
+        border-radius: Theme.radius;
+        border-width: 2px;
+        border-color: Theme.ink;
+        HorizontalLayout {
+            padding: 6px;
+            spacing: 6px;
+            Segment {
+                text: "Upright";
+                selected: Kindil.orientation == ScreenOrientation.portrait;
+                clicked => { Kindil.choose-orientation(ScreenOrientation.portrait); }
             }
-            Divider { }
-            SectionRow { title: "Wi-Fi"; summary: Kindil.wifi-detail; target: Page.wifi; }
-            Divider { }
-            SectionRow {
-                title: "Remote access";
-                summary: "SSH " + root.said(Kindil.ssh) + " · Syncthing " + root.said(Kindil.sync);
-                target: Page.remote;
+            Segment {
+                text: "Turned left";
+                selected: Kindil.orientation == ScreenOrientation.landscape-left;
+                clicked => { Kindil.choose-orientation(ScreenOrientation.landscape-left); }
             }
-            Divider { }
-            SectionRow {
-                title: "Power";
-                summary: "Sleep when idle: " + Kindil.sleep-choices[Kindil.auto-sleep];
-                target: Page.power;
+            Segment {
+                text: "Turned right";
+                selected: Kindil.orientation == ScreenOrientation.landscape-right;
+                clicked => { Kindil.choose-orientation(ScreenOrientation.landscape-right); }
             }
-            Divider { }
-            SectionRow { title: "Updates"; summary: Kindil.update-status; target: Page.updates; }
-            Divider { }
-            SectionRow { title: "About"; summary: "kindil " + Kindil.version + " · battery " + Kindil.battery-label; target: Page.about; }
+            Segment {
+                text: "Upside down";
+                selected: Kindil.orientation == ScreenOrientation.portrait-flipped;
+                clicked => { Kindil.choose-orientation(ScreenOrientation.portrait-flipped); }
+            }
+        }
+    }
+}
+
+component ScreenGroup inherits Group {
+    title: "SCREEN";
+    LightRow { }
+    Divider { }
+    HorizontalLayout {
+        min-height: 84px;
+        spacing: 16px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { text: "Clean screen"; font-size: 23px; font-weight: 600; color: Theme.ink; }
+            Text { text: "Flash once to clear ghosting"; font-size: 18px; color: Theme.ink-2; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button { text: "Refresh"; clicked => { Kindil.clean-screen(); } }
         }
     }
 }
 
 component DisplaySettings inherits SectionPage {
     title: "Display";
-    Group {
-        title: "HOME SCREEN";
-        Rectangle {
-            height: 72px;
-            border-radius: Theme.radius;
-            border-width: 2px;
-            border-color: Theme.ink;
-            HorizontalLayout {
-                padding: 6px;
-                spacing: 6px;
-                Segment {
-                    text: "Prayer times";
-                    selected: Kindil.dashboard == DashboardKind.miqat;
-                    clicked => { Kindil.choose-dashboard(DashboardKind.miqat); }
-                }
-                Segment {
-                    text: "Clock";
-                    selected: Kindil.dashboard == DashboardKind.clock;
-                    clicked => { Kindil.choose-dashboard(DashboardKind.clock); }
-                }
-            }
-        }
-    }
-    Group {
-        title: "SCREEN";
-        LightRow { }
-        Divider { }
-        HorizontalLayout {
-            min-height: 84px;
-            spacing: 16px;
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 1;
-                Text { text: "Clean screen"; font-size: 23px; font-weight: 600; color: Theme.ink; }
-                Text { text: "Flash once to clear ghosting"; font-size: 18px; color: Theme.ink-2; }
-            }
-            VerticalLayout {
-                alignment: center;
-                Button { text: "Refresh"; clicked => { Kindil.clean-screen(); } }
-            }
-        }
+    if !Kindil.landscape: HomeScreenGroup { }
+    if !Kindil.landscape: ScreenGroup { }
+    if !Kindil.landscape: OrientationGroup { }
+    if Kindil.landscape: OrientationGroup { }
+    if Kindil.landscape: Halves {
+        Half { HomeScreenGroup { } }
+        Half { ScreenGroup { } }
     }
 }
 
@@ -1709,64 +1798,79 @@ component LocationStatus inherits Text {
     wrap: word-wrap;
 }
 
-component LocationSettings inherits SectionPage {
-    title: "Location";
-    Group {
-        title: "NOW";
-        if Kindil.location-error != "": Text {
-            text: Kindil.location-error;
-            font-size: 20px;
+component LocationNowGroup inherits Group {
+    title: "NOW";
+    if Kindil.location-error != "": Text {
+        text: Kindil.location-error;
+        font-size: 20px;
+        color: Theme.ink;
+        wrap: word-wrap;
+    }
+    if Kindil.location-error == "": VerticalLayout {
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 4px;
+        Text {
+            text: Kindil.location-title;
+            font-size: 27px;
+            font-weight: 700;
             color: Theme.ink;
             wrap: word-wrap;
         }
-        if Kindil.location-error == "": VerticalLayout {
-            padding-top: 8px;
-            padding-bottom: 8px;
-            spacing: 4px;
-            Text {
-                text: Kindil.location-title;
-                font-size: 27px;
-                font-weight: 700;
-                color: Theme.ink;
-                wrap: word-wrap;
-            }
-            Text {
-                text: "Time zone " + Kindil.location-zone;
-                font-size: 20px;
-                color: Theme.ink-2;
-            }
-            Text {
-                text: "Prayer times, weather, the radar map and the clock follow it.";
-                font-size: 17px;
-                color: Theme.ink-3;
-                wrap: word-wrap;
-            }
+        Text {
+            text: "Time zone " + Kindil.location-zone;
+            font-size: 20px;
+            color: Theme.ink-2;
+        }
+        Text {
+            text: "Prayer times, weather, the radar map and the clock follow it.";
+            font-size: 17px;
+            color: Theme.ink-3;
+            wrap: word-wrap;
         }
     }
-    Group {
-        title: "CHANGE";
-        ActionRow {
-            title: "Search for a city";
-            detail: "Type its name";
-            clicked => { Kindil.go(Page.place-search); }
-        }
-        Divider { }
-        ActionRow {
-            title: "Use my approximate location";
-            detail: "Asks ipinfo.io once, from your internet address";
-            trailing: Kindil.location-busy ? "Finding…" : "";
-            enabled: !Kindil.location-busy;
-            clicked => { Kindil.locate-by-ip(); }
-        }
-        Divider { }
-        ActionRow {
-            title: "Enter coordinates";
-            detail: "Latitude, longitude and time zone";
-            clicked => { Kindil.go(Page.coordinates); }
-        }
+}
+
+component LocationChangeGroup inherits Group {
+    title: "CHANGE";
+    ActionRow {
+        title: "Search for a city";
+        detail: "Type its name";
+        clicked => { Kindil.go(Page.place-search); }
     }
-    if Kindil.location-status != "": Group {
-        LocationStatus { }
+    Divider { }
+    ActionRow {
+        title: "Use my approximate location";
+        detail: "Asks ipinfo.io once, from your internet address";
+        trailing: Kindil.location-busy ? "Finding…" : "";
+        enabled: !Kindil.location-busy;
+        clicked => { Kindil.locate-by-ip(); }
+    }
+    Divider { }
+    ActionRow {
+        title: "Enter coordinates";
+        detail: "Latitude, longitude and time zone";
+        clicked => { Kindil.go(Page.coordinates); }
+    }
+}
+
+component LocationStatusGroup inherits Group {
+    LocationStatus { }
+}
+
+component LocationSettings inherits SectionPage {
+    title: "Location";
+    if !Kindil.landscape: LocationNowGroup { }
+    if !Kindil.landscape: LocationChangeGroup { }
+    if !Kindil.landscape && Kindil.location-status != "": LocationStatusGroup { }
+    if Kindil.landscape: Halves {
+        Half {
+            LocationNowGroup { }
+            if Kindil.location-status != "": LocationStatusGroup { }
+        }
+        Half {
+            LocationChangeGroup { }
+        }
     }
 }
 
@@ -2095,105 +2199,119 @@ component TrustedKeys inherits VerticalLayout {
     }
 }
 
-component RemoteSettings inherits SectionPage {
-    title: "Remote access";
-    Group {
-        SwitchRow {
-            title: "SSH server";
-            detail: Kindil.ssh-detail;
-            state: Kindil.ssh;
-            toggled => { Kindil.toggle-ssh(); }
-        }
-        Divider { }
-        SwitchRow {
-            title: "Start SSH at boot";
-            state: Kindil.ssh-at-boot;
-            toggled => { Kindil.toggle-ssh-at-boot(); }
-        }
-        Divider { }
-        SwitchRow {
-            title: "Syncthing";
-            detail: Kindil.sync-detail;
-            state: Kindil.sync;
-            toggled => { Kindil.toggle-sync(); }
-        }
+component RemoteSwitchesGroup inherits Group {
+    SwitchRow {
+        title: "SSH server";
+        detail: Kindil.ssh-detail;
+        state: Kindil.ssh;
+        toggled => { Kindil.toggle-ssh(); }
     }
-    Group {
-        title: "KINDIL SSH";
-        VerticalLayout {
-            min-height: 76px;
-            alignment: center;
-            spacing: 2px;
-            Text { text: "SSH server"; font-size: 23px; font-weight: 600; color: Theme.ink; }
-            Text { text: Kindil.own-ssh-detail; font-size: 18px; color: Theme.ink-2; wrap: word-wrap; }
-        }
-        if Kindil.ssh-new.length > 0: Divider { }
-        if Kindil.ssh-new.length > 0: NewKeys { }
-        Divider { }
-        TrustedKeys { }
+    Divider { }
+    SwitchRow {
+        title: "Start SSH at boot";
+        state: Kindil.ssh-at-boot;
+        toggled => { Kindil.toggle-ssh-at-boot(); }
+    }
+    Divider { }
+    SwitchRow {
+        title: "Syncthing";
+        detail: Kindil.sync-detail;
+        state: Kindil.sync;
+        toggled => { Kindil.toggle-sync(); }
     }
 }
 
-component PowerSettings inherits SectionPage {
-    title: "Power";
-    Group {
-        title: "SLEEP WHEN IDLE";
-        Rectangle {
-            height: 72px;
-            border-radius: Theme.radius;
-            border-width: 2px;
-            border-color: Theme.ink;
-            HorizontalLayout {
-                padding: 6px;
-                spacing: 4px;
-                for choice[i] in Kindil.sleep-choices: Segment {
-                    text: choice;
-                    selected: i == Kindil.auto-sleep;
-                    clicked => { Kindil.choose-auto-sleep(i); }
-                }
-            }
+component OwnSshGroup inherits Group {
+    title: "KINDIL SSH";
+    VerticalLayout {
+        min-height: 76px;
+        alignment: center;
+        spacing: 2px;
+        Text { text: "SSH server"; font-size: 23px; font-weight: 600; color: Theme.ink; }
+        Text { text: Kindil.own-ssh-detail; font-size: 18px; color: Theme.ink-2; wrap: word-wrap; }
+    }
+    if Kindil.ssh-new.length > 0: Divider { }
+    if Kindil.ssh-new.length > 0: NewKeys { }
+    Divider { }
+    TrustedKeys { }
+}
+
+component RemoteSettings inherits SectionPage {
+    title: "Remote access";
+    if !Kindil.landscape: RemoteSwitchesGroup { }
+    if !Kindil.landscape: OwnSshGroup { }
+    if Kindil.landscape: Halves {
+        Half {
+            RemoteSwitchesGroup { }
         }
-        Text {
-            text: "Doze keeps the dashboard updating on little battery: after 2 minutes without a touch the light goes off and the Kindle sleeps between minute updates. Press the power button to use it. Never keeps it fully awake.";
-            font-size: 17px;
-            color: Theme.ink-3;
-            wrap: word-wrap;
+        Half {
+            OwnSshGroup { }
         }
     }
-    Group {
-        title: "START AT BOOT";
-        if Kindil.boot != BootChoice.unavailable: Rectangle {
-            height: 72px;
-            border-radius: Theme.radius;
-            border-width: 2px;
-            border-color: Theme.ink;
-            HorizontalLayout {
-                padding: 6px;
-                spacing: 4px;
-                Segment {
-                    text: "Off";
-                    selected: Kindil.boot == BootChoice.off;
-                    clicked => { Kindil.choose-boot(BootChoice.off); }
-                }
-                Segment {
-                    text: "After Amazon";
-                    selected: Kindil.boot == BootChoice.after-amazon;
-                    clicked => { Kindil.choose-boot(BootChoice.after-amazon); }
-                }
-                Segment {
-                    text: "Standalone";
-                    selected: Kindil.boot == BootChoice.standalone;
-                    clicked => { Kindil.choose-boot(BootChoice.standalone); }
-                }
+}
+
+component SleepGroup inherits Group {
+    title: "SLEEP WHEN IDLE";
+    Rectangle {
+        height: 72px;
+        border-radius: Theme.radius;
+        border-width: 2px;
+        border-color: Theme.ink;
+        HorizontalLayout {
+            padding: 6px;
+            spacing: 4px;
+            for choice[i] in Kindil.sleep-choices: Segment {
+                text: choice;
+                selected: i == Kindil.auto-sleep;
+                clicked => { Kindil.choose-auto-sleep(i); }
             }
         }
-        Text {
-            text: Kindil.boot-start-detail;
-            font-size: 17px;
-            color: Theme.ink-3;
-            wrap: word-wrap;
+    }
+    Text {
+        text: "Doze keeps the dashboard updating on little battery: after 2 minutes without a touch the light goes off and the Kindle sleeps between minute updates. Press the power button to use it. Never keeps it fully awake.";
+        font-size: 17px;
+        color: Theme.ink-3;
+        wrap: word-wrap;
+    }
+}
+
+component BootGroup inherits Group {
+    title: "START AT BOOT";
+    if Kindil.boot != BootChoice.unavailable: Rectangle {
+        height: 72px;
+        border-radius: Theme.radius;
+        border-width: 2px;
+        border-color: Theme.ink;
+        HorizontalLayout {
+            padding: 6px;
+            spacing: 4px;
+            Segment {
+                text: "Off";
+                selected: Kindil.boot == BootChoice.off;
+                clicked => { Kindil.choose-boot(BootChoice.off); }
+            }
+            Segment {
+                text: "After Amazon";
+                selected: Kindil.boot == BootChoice.after-amazon;
+                clicked => { Kindil.choose-boot(BootChoice.after-amazon); }
+            }
+            Segment {
+                text: "Standalone";
+                selected: Kindil.boot == BootChoice.standalone;
+                clicked => { Kindil.choose-boot(BootChoice.standalone); }
+            }
         }
     }
+    Text {
+        text: Kindil.boot-start-detail;
+        font-size: 17px;
+        color: Theme.ink-3;
+        wrap: word-wrap;
+    }
+}
+
+/// Leaving kindil: Exit to Kindle, Restart and Power off.
+component LeaveGroup inherits VerticalLayout {
     Rectangle { height: 20px; }
     Button {
         text: "Exit to Kindle";
@@ -2208,6 +2326,20 @@ component PowerSettings inherits SectionPage {
     }
     Rectangle { height: 12px; }
     PowerButtons { }
+}
+
+component PowerSettings inherits SectionPage {
+    title: "Power";
+    if !Kindil.landscape: SleepGroup { }
+    if !Kindil.landscape: BootGroup { }
+    if !Kindil.landscape: LeaveGroup { }
+    if Kindil.landscape: Halves {
+        Half {
+            SleepGroup { }
+            BootGroup { }
+        }
+        Half { LeaveGroup { } }
+    }
 }
 
 component UpdateSettings inherits SectionPage {
@@ -2243,93 +2375,108 @@ component UpdateSettings inherits SectionPage {
 }
 
 /// kindil itself (the lantern, version, where it lives), then the device.
+component AboutKindil inherits VerticalLayout {
+    spacing: 6px;
+    HorizontalLayout {
+        alignment: center;
+        Image {
+            source: @image-url("../assets/logo.svg");
+            width: 160px;
+            height: 160px;
+        }
+    }
+    Text {
+        text: "kindil · قنديل";
+        font-size: 40px;
+        font-weight: 700;
+        color: Theme.ink;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: Kindil.version;
+        font-size: 24px;
+        font-weight: 600;
+        color: Theme.ink;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: Kindil.update-checked ? Kindil.update-status : "Not checked for updates yet";
+        font-size: 19px;
+        color: Theme.ink-2;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+    }
+    Rectangle { height: 6px; }
+    Text {
+        text: "A prayer-time dashboard and e-reader for the Kindle Paperwhite";
+        font-size: 20px;
+        color: Theme.ink;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: "github.com/sharno/kindil";
+        font-size: 20px;
+        font-weight: 600;
+        color: Theme.ink-2;
+        horizontal-alignment: center;
+    }
+}
+
+component DeviceGroup inherits Group {
+    title: "DEVICE";
+    for fact in Kindil.facts: HorizontalLayout {
+        min-height: 52px;
+        Text {
+            text: fact.label;
+            font-size: 20px;
+            color: Theme.ink-2;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: fact.value;
+            font-size: 20px;
+            font-weight: 600;
+            color: Theme.ink;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component DozeDrawGroup inherits Group {
+    title: "BATTERY WHILE DOZING";
+    HorizontalLayout {
+        min-height: 52px;
+        Text {
+            text: "Measured draw";
+            font-size: 20px;
+            color: Theme.ink-2;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: Kindil.doze-draw;
+            font-size: 20px;
+            font-weight: 600;
+            color: Theme.ink;
+            vertical-alignment: center;
+        }
+    }
+}
+
 component AboutSettings inherits SectionPage {
     title: "About";
-    VerticalLayout {
-        spacing: 6px;
-        HorizontalLayout {
-            alignment: center;
-            Image {
-                source: @image-url("../assets/logo.svg");
-                width: 160px;
-                height: 160px;
-            }
+    if !Kindil.landscape: AboutKindil { }
+    if !Kindil.landscape: DeviceGroup { }
+    if !Kindil.landscape && Kindil.doze-draw != "": DozeDrawGroup { }
+    if Kindil.landscape: Halves {
+        Half {
+            AboutKindil { }
         }
-        Text {
-            text: "kindil · قنديل";
-            font-size: 40px;
-            font-weight: 700;
-            color: Theme.ink;
-            horizontal-alignment: center;
-        }
-        Text {
-            text: Kindil.version;
-            font-size: 24px;
-            font-weight: 600;
-            color: Theme.ink;
-            horizontal-alignment: center;
-        }
-        Text {
-            text: Kindil.update-checked ? Kindil.update-status : "Not checked for updates yet";
-            font-size: 19px;
-            color: Theme.ink-2;
-            wrap: word-wrap;
-            horizontal-alignment: center;
-        }
-        Rectangle { height: 6px; }
-        Text {
-            text: "A prayer-time dashboard and e-reader for the Kindle Paperwhite";
-            font-size: 20px;
-            color: Theme.ink;
-            wrap: word-wrap;
-            horizontal-alignment: center;
-        }
-        Text {
-            text: "github.com/sharno/kindil";
-            font-size: 20px;
-            font-weight: 600;
-            color: Theme.ink-2;
-            horizontal-alignment: center;
-        }
-    }
-    Group {
-        title: "DEVICE";
-        for fact in Kindil.facts: HorizontalLayout {
-            min-height: 52px;
-            Text {
-                text: fact.label;
-                font-size: 20px;
-                color: Theme.ink-2;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-            Text {
-                text: fact.value;
-                font-size: 20px;
-                font-weight: 600;
-                color: Theme.ink;
-                vertical-alignment: center;
-            }
-        }
-    }
-    if Kindil.doze-draw != "": Group {
-        title: "BATTERY WHILE DOZING";
-        HorizontalLayout {
-            min-height: 52px;
-            Text {
-                text: "Measured draw";
-                font-size: 20px;
-                color: Theme.ink-2;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-            Text {
-                text: Kindil.doze-draw;
-                font-size: 20px;
-                font-weight: 600;
-                color: Theme.ink;
-                vertical-alignment: center;
-            }
+        Half {
+            DeviceGroup { }
+            if Kindil.doze-draw != "": DozeDrawGroup { }
         }
     }
 }
@@ -2456,8 +2603,10 @@ component JoinSheet inherits Sheet {
 
 export component AppWindow inherits Window {
     title: "kindil · قنديل";
-    width: 758px;
-    height: 1024px;
+    // The window's size is the panel's, turned (src/orientation.rs): set by
+    // the backend or the app, never fixed here.
+    preferred-width: 758px;
+    preferred-height: 1024px;
     background: Theme.paper;
     default-font-family: "IBM Plex Sans Arabic";
     default-font-size: 22px;

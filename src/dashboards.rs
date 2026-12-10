@@ -1,15 +1,19 @@
 //! Miqat is its own library (a git subtree of sharno/miqat), not a forked layout.
+use crate::orientation::Orientation;
 use chrono::{DateTime, NaiveDate, Utc};
 use miqat::image::Gray;
-use miqat::layout::{Page, WIDTH};
+use miqat::layout::Page;
 
 /// The status bar's height in `ui/app.slint` (`StatusRow`): the dashboard
 /// shows under it, so Miqat lays its page out in the rest of the panel.
 pub const STATUS_BAR: u32 = 56;
-/// Miqat's page as the window shows it: 758 × (1024 − [`STATUS_BAR`]).
-pub const PAGE: Page = Page::below(STATUS_BAR);
-/// The rows of [`PAGE`] the header draws in.
-pub const HEADER_HEIGHT: u32 = PAGE.header_height();
+
+/// Miqat's page as the window shows it held this way: the window under
+/// [`STATUS_BAR`], 758 × 968 upright, 1024 × 702 on its side. Its header
+/// is a strip of whole rows either way ([`Page::header_height`]).
+pub fn page(orientation: Orientation) -> Page {
+    Page::of(orientation.shape(), STATUS_BAR)
+}
 
 /// A dashboard frame, as the window shows it: the header (clock, date, next
 /// prayer and countdown) and the body under it are separate images, so a
@@ -21,20 +25,20 @@ pub struct Split {
 }
 
 impl Split {
-    /// Cuts a whole page at [`HEADER_HEIGHT`].
-    pub fn of(page: Gray) -> Self {
-        let cut = (page.width * HEADER_HEIGHT.min(page.height)) as usize;
-        let mut pixels = page.pixels;
-        let body = pixels.split_off(cut);
+    /// Cuts a whole `page` at its header's height.
+    pub fn of(page: Page, gray: Gray) -> Self {
+        let rows = page.header_height().min(gray.height);
+        let mut pixels = gray.pixels;
+        let body = pixels.split_off((gray.width * rows) as usize);
         Self {
             header: Gray {
-                width: page.width,
-                height: HEADER_HEIGHT.min(page.height),
+                width: gray.width,
+                height: rows,
                 pixels,
             },
             body: Gray {
-                width: page.width,
-                height: page.height.saturating_sub(HEADER_HEIGHT),
+                width: gray.width,
+                height: gray.height - rows,
                 pixels: body,
             },
         }
@@ -88,16 +92,16 @@ pub fn draw(asked: Draw, shown: Option<Board>, now: Option<Board>) -> Draw {
 pub fn render(
     renderer: &miqat::render::Renderer,
     config: &miqat::config::Config,
-    now: DateTime<Utc>,
+    (now, page): (DateTime<Utc>, Page),
     sources: &miqat::sources::Sources,
 ) -> anyhow::Result<Gray> {
     let prayers = miqat::prayer::DayTimes::current(&config.location, &config.prayer, now)?;
-    renderer.gray(&frame(config, now, &prayers, sources))
+    renderer.gray(&frame(config, (now, page), &prayers, sources))
 }
 
 fn frame<'a>(
     config: &'a miqat::config::Config,
-    now: DateTime<Utc>,
+    (now, page): (DateTime<Utc>, Page),
     prayers: &'a miqat::prayer::DayTimes,
     sources: &'a miqat::sources::Sources,
 ) -> miqat::layout::Frame<'a> {
@@ -107,13 +111,14 @@ fn frame<'a>(
         prayers,
         weather: sources.weather(),
         radar: sources.radar(),
-        page: PAGE,
+        page,
     }
 }
 
 /// The body of the last full frame handed to the window, as Miqat keys it
-/// ([`miqat::render::Body`]): while a full redraw's body is the same, its
-/// pixels are too, and the window still has them.
+/// ([`miqat::render::Body`], whose key holds the page: a body drawn before
+/// the panel turned is never kept): while a full redraw's body is the
+/// same, its pixels are too, and the window still has them.
 ///
 /// Why it matters: a full redraw rasterises the whole page, about twice a
 /// minute tick's work, which keeps a doze wake up past 2 s from its resume;
@@ -147,12 +152,12 @@ pub enum Body {
 pub fn render_full(
     renderer: &miqat::render::Renderer,
     config: &miqat::config::Config,
-    now: DateTime<Utc>,
+    (now, page): (DateTime<Utc>, Page),
     sources: &miqat::sources::Sources,
     bodies: &mut Bodies,
 ) -> anyhow::Result<(Gray, Body)> {
     let prayers = miqat::prayer::DayTimes::current(&config.location, &config.prayer, now)?;
-    let frame = frame(config, now, &prayers, sources);
+    let frame = frame(config, (now, page), &prayers, sources);
     let body = renderer.body(&frame);
     if bodies.shown.as_ref() == Some(&body) {
         return Ok((renderer.header_gray(&frame)?, Body::Same));
@@ -160,17 +165,17 @@ pub fn render_full(
     // Forgotten until the new one is in hand: a failed render leaves the
     // window's body unknown.
     bodies.shown = None;
-    let split = Split::of(renderer.gray(&frame)?);
+    let split = Split::of(page, renderer.gray(&frame)?);
     bodies.shown = Some(body);
     Ok((split.header, Body::Drawn(split.body)))
 }
 
-/// Only the header, [`WIDTH`] × [`HEADER_HEIGHT`]: the same pixels as
-/// [`render`]'s page has there.
+/// Only the header, the page's width × [`Page::header_height`]: the same
+/// pixels as [`render`]'s page has there.
 pub fn render_header(
     renderer: &miqat::render::Renderer,
     config: &miqat::config::Config,
-    now: DateTime<Utc>,
+    (now, page): (DateTime<Utc>, Page),
 ) -> anyhow::Result<Gray> {
     let prayers = miqat::prayer::DayTimes::current(&config.location, &config.prayer, now)?;
     let header = renderer.header_gray(&miqat::layout::Frame {
@@ -179,21 +184,24 @@ pub fn render_header(
         prayers: &prayers,
         weather: None,
         radar: None,
-        page: PAGE,
+        page,
     })?;
-    debug_assert_eq!((header.width, header.height), (WIDTH, HEADER_HEIGHT));
+    debug_assert_eq!(
+        (header.width, header.height),
+        (page.width(), page.header_height())
+    );
     Ok(header)
 }
 
 /// Deterministic layout fixture without fetching weather, radar or map tiles.
 pub fn preview(
     config: &miqat::config::Config,
-    now: DateTime<Utc>,
+    (now, page): (DateTime<Utc>, Page),
 ) -> anyhow::Result<miqat::image::Gray> {
     preview_with(
         &miqat::render::Renderer::new(config.display.contrast),
         config,
-        now,
+        (now, page),
     )
 }
 
@@ -201,7 +209,7 @@ pub fn preview(
 /// made-up map (rings of rain round the centre) instead of fetched tiles.
 pub fn preview_rain(
     config: &miqat::config::Config,
-    now: DateTime<Utc>,
+    (now, page): (DateTime<Utc>, Page),
 ) -> anyhow::Result<miqat::image::Gray> {
     let renderer = miqat::render::Renderer::new(config.display.contrast);
     let mut weather = fixture_weather(config)?;
@@ -236,7 +244,7 @@ pub fn preview_rain(
         },
         fetched_at: now,
     };
-    frame_with(&renderer, config, now, weather, Some(&radar))
+    frame_with(&renderer, config, (now, page), weather, Some(&radar))
 }
 
 fn fixture_weather(config: &miqat::config::Config) -> anyhow::Result<miqat::weather::Weather> {
@@ -249,15 +257,21 @@ fn fixture_weather(config: &miqat::config::Config) -> anyhow::Result<miqat::weat
 fn preview_with(
     renderer: &miqat::render::Renderer,
     config: &miqat::config::Config,
-    now: DateTime<Utc>,
+    (now, page): (DateTime<Utc>, Page),
 ) -> anyhow::Result<miqat::image::Gray> {
-    frame_with(renderer, config, now, fixture_weather(config)?, None)
+    frame_with(
+        renderer,
+        config,
+        (now, page),
+        fixture_weather(config)?,
+        None,
+    )
 }
 
 fn frame_with(
     renderer: &miqat::render::Renderer,
     config: &miqat::config::Config,
-    now: DateTime<Utc>,
+    (now, page): (DateTime<Utc>, Page),
     weather: miqat::weather::Weather,
     radar: Option<&miqat::sources::Snapshot<miqat::radar::RadarImage>>,
 ) -> anyhow::Result<miqat::image::Gray> {
@@ -272,19 +286,19 @@ fn frame_with(
         prayers: &prayers,
         weather: Some(&snapshot),
         radar,
-        page: PAGE,
+        page,
     })
 }
 
 /// [`preview`]'s header alone.
 pub fn preview_header(
     config: &miqat::config::Config,
-    now: DateTime<Utc>,
+    (now, page): (DateTime<Utc>, Page),
 ) -> anyhow::Result<miqat::image::Gray> {
     render_header(
         &miqat::render::Renderer::new(config.display.contrast),
         config,
-        now,
+        (now, page),
     )
 }
 
@@ -297,6 +311,10 @@ mod tests {
         toml::from_str(include_str!("../examples/miqat.toml")).unwrap()
     }
 
+    fn upright() -> Page {
+        page(Orientation::Portrait)
+    }
+
     /// A full redraw five minutes on, its body unchanged, renders only the
     /// header, the same as a tick's; the window's body is the one a fresh
     /// render would draw. A new day, or a forgotten body, renders it anew.
@@ -307,60 +325,105 @@ mod tests {
         let sources = miqat::sources::Sources::new(&config);
         let noon = DateTime::from_timestamp(1_794_398_400, 0).unwrap();
         let mut bodies = Bodies::default();
-        let full = |at, bodies: &mut Bodies| {
-            render_full(&renderer, &config, at, &sources, bodies).unwrap()
+        let full = |at, page, bodies: &mut Bodies| {
+            render_full(&renderer, &config, (at, page), &sources, bodies).unwrap()
         };
-        let (header, Body::Drawn(body)) = full(noon, &mut bodies) else {
+        let (header, Body::Drawn(body)) = full(noon, upright(), &mut bodies) else {
             panic!("the first full frame renders its body");
         };
-        assert_eq!(header, render_header(&renderer, &config, noon).unwrap());
-        let later = noon + TimeDelta::minutes(5);
-        let (header, kept) = full(later, &mut bodies);
-        assert_eq!(kept, Body::Same);
-        assert_eq!(header, render_header(&renderer, &config, later).unwrap());
         assert_eq!(
-            Split::of(render(&renderer, &config, later, &sources).unwrap()).body,
+            header,
+            render_header(&renderer, &config, (noon, upright())).unwrap()
+        );
+        let later = noon + TimeDelta::minutes(5);
+        let (header, kept) = full(later, upright(), &mut bodies);
+        assert_eq!(kept, Body::Same);
+        assert_eq!(
+            header,
+            render_header(&renderer, &config, (later, upright())).unwrap()
+        );
+        assert_eq!(
+            Split::of(
+                upright(),
+                render(&renderer, &config, (later, upright()), &sources).unwrap()
+            )
+            .body,
             body,
             "the window's body is the one a full render draws"
         );
+        // On its side, the body on screen is no longer this page's: drawn
+        // anew. Turned the other way on its side, the window's page is the
+        // same (the renderer turns it), and so is the body; back upright,
+        // drawn anew again.
+        let (_, Body::Drawn(turned)) = full(later, page(Orientation::LandscapeLeft), &mut bodies)
+        else {
+            panic!("a turned page renders its body");
+        };
+        assert_eq!((turned.width, turned.height), (1024, 702 - 212));
+        assert_eq!(
+            full(later, page(Orientation::LandscapeRight), &mut bodies).1,
+            Body::Same
+        );
+        assert!(matches!(
+            full(later, page(Orientation::PortraitFlipped), &mut bodies).1,
+            Body::Drawn(_)
+        ));
+        assert_eq!(full(later, upright(), &mut bodies).1, Body::Same);
         let tomorrow = noon + TimeDelta::days(1);
-        assert!(matches!(full(tomorrow, &mut bodies).1, Body::Drawn(_)));
+        assert!(matches!(
+            full(tomorrow, upright(), &mut bodies).1,
+            Body::Drawn(_)
+        ));
         bodies.forget();
-        assert!(matches!(full(tomorrow, &mut bodies).1, Body::Drawn(_)));
+        assert!(matches!(
+            full(tomorrow, upright(), &mut bodies).1,
+            Body::Drawn(_)
+        ));
     }
 
     #[test]
     fn a_page_splits_at_the_header() {
-        let page = Gray {
-            width: 2,
-            height: HEADER_HEIGHT + 2,
-            pixels: (0..2 * (HEADER_HEIGHT + 2))
-                .map(|i| (i % 251) as u8)
-                .collect(),
-        };
-        let split = Split::of(page.clone());
-        assert_eq!(split.header.height, HEADER_HEIGHT);
-        assert_eq!(split.body.height, 2);
-        assert_eq!(
-            [split.header.pixels, split.body.pixels].concat(),
-            page.pixels
-        );
+        for orientation in Orientation::ALL {
+            let at = page(orientation);
+            let rows = at.header_height();
+            let gray = Gray {
+                width: 2,
+                height: rows + 2,
+                pixels: (0..2 * (rows + 2)).map(|i| (i % 251) as u8).collect(),
+            };
+            let split = Split::of(at, gray.clone());
+            assert_eq!(split.header.height, rows);
+            assert_eq!(split.body.height, 2);
+            assert_eq!(
+                [split.header.pixels, split.body.pixels].concat(),
+                gray.pixels
+            );
+        }
     }
 
     #[test]
     fn the_page_fits_under_the_status_bar() {
         let config = config();
         let noon = DateTime::from_timestamp(1_794_398_400, 0).unwrap();
-        for page in [
-            preview(&config, noon).unwrap(),
-            preview_rain(&config, noon).unwrap(),
+        for (orientation, (width, height), header) in [
+            (Orientation::Portrait, (758, 1024), 282),
+            (Orientation::PortraitFlipped, (758, 1024), 282),
+            (Orientation::LandscapeLeft, (1024, 758), 212),
+            (Orientation::LandscapeRight, (1024, 758), 212),
         ] {
-            assert_eq!((page.width, page.height), (WIDTH, 1024 - STATUS_BAR));
-            let split = Split::of(page);
-            assert_eq!(split.header.height, HEADER_HEIGHT);
-            assert_eq!(split.header.height + split.body.height, 1024 - STATUS_BAR);
+            let at = page(orientation);
+            let window = orientation.window();
+            assert_eq!((window.width, window.height), (width, height));
+            for gray in [
+                preview(&config, (noon, at)).unwrap(),
+                preview_rain(&config, (noon, at)).unwrap(),
+            ] {
+                assert_eq!((gray.width, gray.height), (width, height - STATUS_BAR));
+                let split = Split::of(at, gray);
+                assert_eq!(split.header.height, header);
+                assert_eq!(split.header.height + split.body.height, height - STATUS_BAR);
+            }
         }
-        assert_eq!(HEADER_HEIGHT, 282);
     }
 
     #[test]
@@ -391,14 +454,19 @@ mod tests {
         let noon = DateTime::from_timestamp(1_794_398_400, 0).unwrap();
         let minute = noon + TimeDelta::minutes(1);
         assert_eq!(Board::at(&config, noon), Board::at(&config, minute));
-        let shown = Split::of(preview(&config, noon).unwrap());
-        let header = preview_header(&config, minute).unwrap();
-        assert_ne!(header, shown.header, "the clock and countdown moved on");
-        let patched = Split {
-            header,
-            body: shown.body,
-        };
-        assert_eq!(patched, Split::of(preview(&config, minute).unwrap()));
+        for at in [upright(), page(Orientation::LandscapeLeft)] {
+            let shown = Split::of(at, preview(&config, (noon, at)).unwrap());
+            let header = preview_header(&config, (minute, at)).unwrap();
+            assert_ne!(header, shown.header, "the clock and countdown moved on");
+            let patched = Split {
+                header,
+                body: shown.body,
+            };
+            assert_eq!(
+                patched,
+                Split::of(at, preview(&config, (minute, at)).unwrap())
+            );
+        }
     }
 
     /// The countdown and the prayer a header shows at `now`, as minutes.
@@ -411,7 +479,7 @@ mod tests {
             prayers: &prayers,
             weather: None,
             radar: None,
-            page: PAGE,
+            page: upright(),
         });
         let (english, _) = prayers.upcoming(now).prayer.names(prayers.date.weekday());
         assert!(svg.contains(&format!(">{english}</text>")));
@@ -534,15 +602,17 @@ mod tests {
             (0..rounds).for_each(|i| f(noon + TimeDelta::minutes(i)));
             start.elapsed() / rounds as u32
         };
+        let at = upright();
         let full = time(&|now| {
-            let page = render(&renderer, &config, now, &sources).unwrap();
-            std::hint::black_box(Split::of(page));
+            let gray = render(&renderer, &config, (now, at), &sources).unwrap();
+            std::hint::black_box(Split::of(at, gray));
         });
         let full_weather = time(&|now| {
-            std::hint::black_box(Split::of(preview_with(&renderer, &config, now).unwrap()));
+            let gray = preview_with(&renderer, &config, (now, at)).unwrap();
+            std::hint::black_box(Split::of(at, gray));
         });
         let header = time(&|now| {
-            std::hint::black_box(render_header(&renderer, &config, now).unwrap());
+            std::hint::black_box(render_header(&renderer, &config, (now, at)).unwrap());
         });
         let board = time(&|now| {
             std::hint::black_box(Board::at(&config, now));
