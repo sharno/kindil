@@ -7,7 +7,7 @@ use crate::config::Contrast;
 use crate::image::{Gray, luma_over_white};
 use crate::layout::{self, Frame};
 
-const FONTS: [&[u8]; 3] = [
+pub(crate) const FONTS: [&[u8]; 3] = [
     include_bytes!("../assets/fonts/IBMPlexSansArabic-Regular.ttf"),
     include_bytes!("../assets/fonts/IBMPlexSansArabic-SemiBold.ttf"),
     include_bytes!("../assets/fonts/IBMPlexSansArabic-Bold.ttf"),
@@ -25,6 +25,10 @@ pub struct Renderer {
 /// ([`Renderer::header_gray`]) while the body stays the same.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Body {
+    /// The page's shape and size: a body drawn for another page (the
+    /// panel turned since) is never taken for this one's, even should its
+    /// text match.
+    page: layout::Page,
     svg: String,
     radar: Option<Gray>,
     contrast: Contrast,
@@ -43,15 +47,20 @@ impl Renderer {
         self.gray(frame)?.encode_png()
     }
 
-    /// The whole page, [`layout::WIDTH`] × the frame's page height.
+    /// The whole page, as wide and tall as the frame's page.
     pub fn gray(&self, frame: &Frame) -> anyhow::Result<Gray> {
-        self.rasterize(&layout::svg(frame), frame.page.height(), drawn_radar(frame))
+        self.rasterize(
+            &layout::svg(frame),
+            (frame.page.width(), frame.page.height()),
+            drawn_radar(frame),
+        )
     }
 
     /// What `frame`'s page draws below the header from: cheap, no
     /// rasterising.
     pub fn body(&self, frame: &Frame) -> Body {
         Body {
+            page: frame.page,
             svg: layout::body_svg(frame),
             radar: drawn_radar(frame).map(|(map, _, _)| map.clone()),
             contrast: self.contrast,
@@ -62,31 +71,34 @@ impl Renderer {
     /// [`Self::gray`]'s page, pixel for pixel, at a fraction of the cost.
     /// The frame's weather and radar aren't used.
     pub fn header_gray(&self, frame: &Frame) -> anyhow::Result<Gray> {
-        self.rasterize(&layout::header_svg(frame), frame.page.header_height(), None)
+        self.rasterize(
+            &layout::header_svg(frame),
+            (frame.page.width(), frame.page.header_height()),
+            None,
+        )
     }
 
     /// Rasterises a full-page dashboard SVG, blitting an optional radar raster first at (left, top).
     pub fn gray_svg(&self, svg: &str, radar: Option<(&Gray, i64, i64)>) -> anyhow::Result<Gray> {
-        self.rasterize(svg, layout::HEIGHT, radar)
+        self.rasterize(svg, (layout::WIDTH, layout::HEIGHT), radar)
     }
 
-    /// The top `height` rows of the page `svg` draws.
+    /// The top `height` rows of the page `svg` draws, `width` wide.
     fn rasterize(
         &self,
         svg: &str,
-        height: u32,
+        (width, height): (u32, u32),
         radar: Option<(&Gray, i64, i64)>,
     ) -> anyhow::Result<Gray> {
         let tree = usvg::Tree::from_str(svg, &self.options).context("parsing SVG")?;
-        let mut pixmap =
-            tiny_skia::Pixmap::new(layout::WIDTH, height).context("allocating canvas")?;
+        let mut pixmap = tiny_skia::Pixmap::new(width, height).context("allocating canvas")?;
         pixmap.fill(tiny_skia::Color::WHITE);
         if let Some((map, left, top)) = radar {
             draw_gray(&mut pixmap, map, left, top);
         }
         resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
         Ok(Gray {
-            width: layout::WIDTH,
+            width,
             height,
             // The canvas is opaque, so premultiplied and straight RGBA agree.
             pixels: pixmap
@@ -104,10 +116,13 @@ impl Renderer {
 /// The radar raster a page lays under its SVG, and where: only when rain
 /// is expected.
 fn drawn_radar<'a>(frame: &Frame<'a>) -> Option<(&'a Gray, i64, i64)> {
-    frame
-        .radar
-        .filter(|_| frame.rain_expected())
-        .map(|radar| (&radar.data.map, layout::RADAR_LEFT, frame.page.radar_top()))
+    frame.radar.filter(|_| frame.rain_expected()).map(|radar| {
+        (
+            &radar.data.map,
+            frame.page.radar_left(),
+            frame.page.radar_top(),
+        )
+    })
 }
 
 fn draw_gray(pixmap: &mut tiny_skia::Pixmap, image: &Gray, left: i64, top: i64) {
@@ -142,7 +157,7 @@ mod tests {
     use super::*;
 
     use crate::config::{ClockFormat, Config};
-    use crate::layout::Page;
+    use crate::layout::{Page, Shape};
     use crate::prayer::DayTimes;
     use crate::sources::Snapshot;
     use crate::weather::{Quarter, WET_MM};
@@ -176,9 +191,16 @@ mod tests {
         };
         let (dry, wet) = (snapshot(weather), snapshot(rainy));
         let renderer = Renderer::new(config.display.contrast);
-        // A whole page, and one under kindil's status bar.
-        for (page_size, header_height) in [(Page::FULL, 300), (Page::below(56), 282)] {
-            let header_len = (layout::WIDTH * header_height) as usize;
+        // A whole page, and one under kindil's status bar, upright and on
+        // its side.
+        for (page_size, header_height) in [
+            (Page::FULL, 300),
+            (Page::below(56), 282),
+            (Page::of(Shape::Landscape, 0), 212),
+            (Page::of(Shape::Landscape, 56), 212),
+        ] {
+            let width = page_size.width();
+            let header_len = (width * header_height) as usize;
             for clock in [ClockFormat::TwentyFourHour, ClockFormat::TwelveHour] {
                 config.display.clock = clock;
                 // Through a day, each prayer's countdown in turn, and past Isha.
@@ -195,15 +217,9 @@ mod tests {
                             page: page_size,
                         };
                         let page = renderer.gray(&frame).unwrap();
-                        assert_eq!(
-                            (page.width, page.height),
-                            (layout::WIDTH, page_size.height())
-                        );
+                        assert_eq!((page.width, page.height), (width, page_size.height()));
                         let header = renderer.header_gray(&frame).unwrap();
-                        assert_eq!(
-                            (header.width, header.height),
-                            (layout::WIDTH, header_height)
-                        );
+                        assert_eq!((header.width, header.height), (width, header_height));
                         assert!(
                             page.pixels[..header_len] == header.pixels[..],
                             "the header differs from the page's top at {now} ({clock:?}, \
@@ -261,11 +277,15 @@ mod tests {
             },
             fetched_at: start,
         };
-        let page = Page::below(56);
-        let header_len = (layout::WIDTH * page.header_height()) as usize;
         let renderer = Renderer::new(config.display.contrast);
         let (mut same, mut changed) = (0, 0);
-        for clock in [ClockFormat::TwentyFourHour, ClockFormat::TwelveHour] {
+        for (page, clock) in [Page::below(56), Page::of(Shape::Landscape, 56)]
+            .into_iter()
+            .flat_map(|page| {
+                [ClockFormat::TwentyFourHour, ClockFormat::TwelveHour].map(|clock| (page, clock))
+            })
+        {
+            let header_len = (page.width() * page.header_height()) as usize;
             config.display.clock = clock;
             for (weather, radar) in [(None, None), (Some(&dry), None), (Some(&wet), Some(&radar))] {
                 for hours in (1..24).step_by(4) {
@@ -303,7 +323,41 @@ mod tests {
                 }
             }
         }
-        assert!(same > 50 && changed > 5, "{same} same, {changed} changed");
+        assert!(same > 100 && changed > 10, "{same} same, {changed} changed");
+    }
+
+    /// The same moment's body on a page turned on its side is another
+    /// body: a host never keeps a body drawn before the panel turned.
+    #[test]
+    fn a_body_is_its_pages_own() {
+        let config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        let now = crate::weather::decode(
+            include_str!("../tests/fixtures/open-meteo.json"),
+            config.location.timezone,
+        )
+        .unwrap()
+        .hours[0]
+            .at;
+        let prayers = DayTimes::current(&config.location, &config.prayer, now).unwrap();
+        let renderer = Renderer::new(config.display.contrast);
+        let body = |page| {
+            renderer.body(&Frame {
+                now,
+                config: &config,
+                prayers: &prayers,
+                weather: None,
+                radar: None,
+                page,
+            })
+        };
+        let portrait = body(Page::below(56));
+        assert_eq!(portrait, body(Page::below(56)));
+        assert_ne!(portrait, body(Page::of(Shape::Landscape, 56)));
+        assert_ne!(
+            body(Page::of(Shape::Landscape, 56)),
+            body(Page::of(Shape::Landscape, 0)),
+            "nor one drawn for another height"
+        );
     }
 
     /// Under a bar, the page is the full page's elements with the spacing
