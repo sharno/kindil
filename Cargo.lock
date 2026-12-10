@@ -3088,6 +3088,7 @@ dependencies = [
  "log",
  "minisign-verify",
  "miqat",
+ "panel-rotation",
  "rand",
  "rbook",
  "rsntp",
@@ -4147,6 +4148,13 @@ dependencies = [
  "tokio",
  "windows",
  "windows-strings",
+]
+
+[[package]]
+name = "panel-rotation"
+version = "0.1.0"
+dependencies = [
+ "slint",
 ]
 
 [[package]]
@@ -5501,6 +5509,7 @@ dependencies = [
  "fontique",
  "libc",
  "log",
+ "panel-rotation",
  "slint",
 ]
 

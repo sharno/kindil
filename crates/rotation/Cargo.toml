@@ -1,0 +1,11 @@
+[package]
+name = "panel-rotation"
+version = "0.1.0"
+edition = "2021"
+description = "Where a turned window's pixels land on the panel, and where a touch on the panel lands in the window"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Only for the renderer's own name of each rotation.
+slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-18", "renderer-software"] }

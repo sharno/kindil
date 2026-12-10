@@ -20,6 +20,8 @@ members = ["examples/*"]
 [dependencies]
 slint = { version = "1.18", default-features = false, features = ["compat-1-2", "std", "renderer-software", "software-renderer-path"] }
 libc = "0.2"
+# kindil patch: the screen's turn, one definition for display and touch.
+panel-rotation = { path = "../../crates/rotation" }
 log = "0.4"
 # Pulled in transitively by slint (fontique via i-slint-common/parley, fontdb
 # via usvg/resvg). Their default features link to libfontconfig, which isn't in

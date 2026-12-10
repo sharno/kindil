@@ -1,21 +1,20 @@
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slint::Rgb8Pixel;
-use slint::platform::software_renderer::{
-    MinimalSoftwareWindow, RenderingRotation, RepaintBufferType,
-};
+use panel_rotation::{Rotation, Size};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{EventLoopProxy, Platform, PlatformError, WindowAdapter};
 
 use crate::framebuffer::{Framebuffer, Pass};
 use crate::power::{arm_wakealarm, find_wakealarm, suspend_to_mem};
 use crate::touch::{TouchInput, has_accelerometer};
 use crate::wakeup::{self, KindleEventLoopProxy, Queue, Wakeup};
-use crate::{OnWakeCallback, WakeSchedule};
+use crate::{OnWakeCallback, WakeSchedule, load_rotation};
 
 // Animations get redrawn at most ~30 fps. E-ink can't keep up with anything
 // faster, so quicker wakes would just waste battery.
@@ -30,7 +29,7 @@ pub(crate) struct KindlePlatform {
     pub(crate) wake_schedule: Arc<Mutex<Option<WakeSchedule>>>,
     pub(crate) on_wake: OnWakeCallback,
     black_and_white: Arc<AtomicBool>,
-    rotation: Arc<AtomicU32>,
+    rotation: Arc<AtomicU8>,
     full_refresh: Arc<AtomicBool>,
     touches: Arc<AtomicU64>,
     motion: Arc<AtomicBool>,
@@ -144,7 +143,7 @@ impl KindlePlatform {
         wake_schedule: Arc<Mutex<Option<WakeSchedule>>>,
         on_wake: OnWakeCallback,
         black_and_white: Arc<AtomicBool>,
-        rotation: Arc<AtomicU32>,
+        rotation: Arc<AtomicU8>,
         full_refresh: Arc<AtomicBool>,
         touches: Arc<AtomicU64>,
         motion: Arc<AtomicBool>,
@@ -255,17 +254,17 @@ impl Platform for KindlePlatform {
         let mut gray_buffer = vec![0u8; width];
 
         let render_offset = launch_render_offset();
-        let add_launch_offset = |app_rotation: u32| (app_rotation + render_offset) % 360;
-        // 90 or 270 rotated window is landscape mode
-        let (panel_width, panel_height) = (frame_buffer.width, frame_buffer.height);
-        let window_size = |app_rotation: u32| {
-            if add_launch_offset(app_rotation).is_multiple_of(180) {
-                slint::PhysicalSize::new(panel_width, panel_height)
-            } else {
-                slint::PhysicalSize::new(panel_height, panel_width)
-            }
+        let add_launch_offset = |app_rotation: Rotation| app_rotation.then(render_offset);
+        // A quarter turn swaps the window's sides: landscape.
+        let panel = Size {
+            width: frame_buffer.width,
+            height: frame_buffer.height,
         };
-        let mut applied_rotation = self.rotation.load(Ordering::Relaxed);
+        let window_size = |app_rotation: Rotation| {
+            let size = add_launch_offset(app_rotation).window(panel);
+            slint::PhysicalSize::new(size.width, size.height)
+        };
+        let mut applied_rotation = load_rotation(&self.rotation);
         self.window.set_size(window_size(applied_rotation));
 
         let wakeup_read_fd = self.wakeup.read.as_raw_fd();
@@ -377,7 +376,7 @@ impl Platform for KindlePlatform {
             let black_and_white =
                 self.black_and_white.load(Ordering::Relaxed) || frame.is_motion();
 
-            let app_rotation = self.rotation.load(Ordering::Relaxed);
+            let app_rotation = load_rotation(&self.rotation);
             let rotation_changed = app_rotation != applied_rotation;
             if rotation_changed {
                 applied_rotation = app_rotation;
@@ -385,12 +384,12 @@ impl Platform for KindlePlatform {
                 self.window.request_redraw();
             }
             self.window.draw_if_needed(|renderer| {
-                renderer.set_rendering_rotation(match add_launch_offset(applied_rotation) {
-                    90 => RenderingRotation::Rotate90,
-                    180 => RenderingRotation::Rotate180,
-                    270 => RenderingRotation::Rotate270,
-                    _ => RenderingRotation::NoRotation,
-                });
+                // The renderer turns the window as it draws, so `dirty` is
+                // already the panel's rectangle (a header strip in
+                // landscape is a column of the panel), and updates stay
+                // partial. Not the EPDC's own rotate: kindil's
+                // docs/HOW-IT-WORKS.md, Screen orientation, says why.
+                renderer.set_rendering_rotation(add_launch_offset(applied_rotation).rendering());
                 // Settling repaints everything: A2 frames left black-and-white
                 // pixels wherever the content moved.
                 if rotation_changed || matches!(frame, Frame::Settle(_)) {
@@ -465,13 +464,17 @@ fn duration_to_ms(d: Duration) -> libc::c_int {
 /// held the other way up. Touch input then already arrives flipped, but the
 /// framebuffer does not, so rendering has to compensate by whatever the
 /// framework thinks is up when the app starts. 
-fn launch_render_offset() -> u32 {
+fn launch_render_offset() -> Rotation {
     let flipped = has_accelerometer()
         && std::process::Command::new("lipc-get-prop")
             .args(["com.lab126.winmgr", "accelerometer"])
             .output()
             .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"D");
-    if flipped { 180 } else { 0 }
+    if flipped {
+        Rotation::HalfTurn
+    } else {
+        Rotation::None
+    }
 }
 
 #[cfg(test)]
