@@ -245,6 +245,12 @@ pub trait Host: Send + Sync {
     fn catch_up_clock(&self) -> Option<crate::clock::Correction> {
         None
     }
+    /// At start: returns once Wi-Fi's first lease is applied (route and
+    /// name servers), or fails if Wi-Fi is off or no lease came in time.
+    /// Blocks for up to minutes: call from a worker thread.
+    fn await_first_lease(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Online: sets the clock (and the RTC) from network time if it is off.
     /// Blocks for a few seconds: call from a worker thread.
     fn sync_clock(&self) -> anyhow::Result<Option<crate::clock::Correction>> {

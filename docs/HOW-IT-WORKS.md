@@ -102,8 +102,9 @@ against them: see [Formal models](DEVELOP.md#formal-models).
     fast that night. So after each nap or sleep kindil puts the clock back
     within `rtc0`'s second, forward or back, where that second begins being
     measured (to 10 ms) after each SNTP sync. Whenever it goes online (at
-    start once Wi-Fi has an address, each doze fetch once the renewed lease
-    has set the route and name servers, each wake) it asks pool.ntp.org,
+    start once Wi-Fi's first lease has set the address, the route and the
+    name servers, each doze fetch once the renewed lease has, each wake)
+    it asks pool.ntp.org,
     time.google.com and time.cloudflare.com (SNTP, at most 4 s in all) and
     sets the clock when two agree it is off by a quarter second or more;
     with UDP 123 blocked, the `Date` of Open-Meteo's HTTP answer does (at

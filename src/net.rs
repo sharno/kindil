@@ -76,7 +76,7 @@ const SCAN_FRESH: Duration = Duration::from_secs(120);
 const SCAN_LIMIT: Duration = Duration::from_secs(60);
 /// How often udhcpc's supervisor looks whether it still runs.
 const DHCP_POLL: Duration = Duration::from_millis(500);
-/// After a resume's rejoin, the most kindil waits for udhcpc's hook to
+/// After a resume's rejoin, the most kindil waits for the DHCP client to
 /// apply the renewed lease (the default route, the name servers) before
 /// anything goes online: the resume took the route with the interface.
 const LEASE_APPLIED_WAIT: Duration = Duration::from_secs(8);
@@ -225,6 +225,35 @@ impl Net {
         guard
     }
 
+    /// After a start: waits up to `limit` for Wi-Fi's first lease to be
+    /// applied, route and name servers too, so what goes online next
+    /// finds the network. An address alone isn't that: udhcpc's hook sets
+    /// it first, then the route, then `resolv.conf` (src/dhcp.rs), and
+    /// wpa_supplicant reports it as soon as it is on the interface. A
+    /// lookup in between fails with EAI_AGAIN ("Try again").
+    pub fn await_lease(&self, limit: Duration) -> anyhow::Result<()> {
+        let since = Instant::now();
+        loop {
+            match reach(Net::wanted(), self.power(), self.lease_applied()) {
+                Reach::Usable => return Ok(()),
+                Reach::SwitchedOff => anyhow::bail!("Wi-Fi is switched off"),
+                Reach::Coming if since.elapsed() >= limit => {
+                    anyhow::bail!("no lease within {} s", limit.as_secs())
+                }
+                Reach::Coming => std::thread::sleep(Duration::from_millis(250)),
+            }
+        }
+    }
+
+    /// Whether a lease of the running DHCP client is on the interface in
+    /// full: kindil's own client's, or one udhcpc's hook marked, last.
+    fn lease_applied(&self) -> bool {
+        match lock(&self.client).as_ref() {
+            Some(client) => client.lease().is_some(),
+            None => self.dhcp_pid().and_then(crate::dhcp::marker).is_some(),
+        }
+    }
+
     /// The Wi-Fi the stack runs (or last ran).
     pub fn backend(&self) -> Backend {
         *lock(&self.backend)
@@ -310,8 +339,8 @@ impl Net {
             if self.backend() == Backend::Supplicant {
                 let renewal = self.reconnect_supplicant()?;
                 drop(transition);
-                if let Some(renewal) = renewal {
-                    lease_applied(renewal, LEASE_APPLIED_WAIT);
+                if let Some(pending) = renewal {
+                    lease_applied(self, pending, LEASE_APPLIED_WAIT);
                 }
                 return Ok(());
             }
@@ -334,7 +363,7 @@ impl Net {
 
     /// `reconnect` for wpa_supplicant, with `lifecycle` held: the renewal
     /// asked of udhcpc, if one was.
-    fn reconnect_supplicant(self: &Arc<Self>) -> anyhow::Result<Option<Renewal>> {
+    fn reconnect_supplicant(self: &Arc<Self>) -> anyhow::Result<Option<Pending>> {
         let rejoined =
             wifi::open(INTERFACE).and_then(|wpa| wpa.command("REASSOCIATE").map(|_| wpa));
         let Ok(wpa) = rejoined else {
@@ -348,19 +377,16 @@ impl Net {
             anyhow::ensure!(since.elapsed() < JOIN_WAIT, "no access point joined");
             std::thread::sleep(Duration::from_millis(100));
         }
-        self.renew()
+        self.renew().map(Some)
     }
 
     /// After a join or a resume with wpa_supplicant: udhcpc renews the
-    /// lease now (the renewal asked of it); kindil's own client keeps it
-    /// until T1 if it is for this network, and asks afresh if not.
-    fn renew(&self) -> anyhow::Result<Option<Renewal>> {
+    /// lease now; kindil's own client keeps it until T1 if it is for this
+    /// network, and asks afresh if not. What was asked, to wait on.
+    fn renew(&self) -> anyhow::Result<Pending> {
         match lock(&self.client).as_ref() {
-            Some(client) => {
-                client.request(current_network());
-                Ok(None)
-            }
-            None => renew_dhcp().map(Some),
+            Some(client) => Ok(Pending::Own(client.request(current_network()))),
+            None => renew_dhcp().map(Pending::Udhcpc),
         }
     }
 
@@ -1243,6 +1269,14 @@ fn renew_dhcp() -> anyhow::Result<Renewal> {
     })
 }
 
+/// A lease asked of the DHCP client after a join or a resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    Udhcpc(Renewal),
+    /// kindil's own client's request, by its number.
+    Own(u32),
+}
+
 /// A renewal asked of udhcpc `pid` at `asked` ([`crate::dhcp::monotonic`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Renewal {
@@ -1258,12 +1292,40 @@ impl Renewal {
     }
 }
 
-/// Waits up to `wait` for udhcpc's hook to apply `renewal`'s lease: it
-/// leaves its marker last, after the route and the name servers.
-fn lease_applied(renewal: Renewal, wait: Duration) -> bool {
+/// How far a started Wi-Fi is from being usable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// On, with a lease applied: the route and the name servers are set.
+    Usable,
+    /// Starting, joining, or waiting for its lease.
+    Coming,
+    /// Switched off in Settings: nothing to wait for.
+    SwitchedOff,
+}
+
+/// Where Wi-Fi is, with the switch at `wanted`, the stack at `power` (On
+/// only once a start has come up) and whether its lease is `applied`.
+pub fn reach(wanted: Power, power: Power, applied: bool) -> Reach {
+    match (wanted, power, applied) {
+        (Power::Off, _, _) => Reach::SwitchedOff,
+        (Power::On, Power::On, true) => Reach::Usable,
+        (Power::On, Power::On, false) | (Power::On, Power::Off, _) => Reach::Coming,
+    }
+}
+
+/// Waits up to `wait` for the DHCP client to apply what `pending` asked
+/// for: udhcpc's hook leaves its marker last, after the route and the
+/// name servers; kindil's own client records the lease once it is on.
+fn lease_applied(net: &Net, pending: Pending, wait: Duration) -> bool {
     let since = Instant::now();
     loop {
-        if renewal.applied_by(crate::dhcp::marker(renewal.pid)) {
+        let applied = match pending {
+            Pending::Udhcpc(renewal) => renewal.applied_by(crate::dhcp::marker(renewal.pid)),
+            Pending::Own(ask) => lock(&net.client)
+                .as_ref()
+                .is_none_or(|client| client.marker(ask).is_some()),
+        };
+        if applied {
             return true;
         }
         if since.elapsed() >= wait {
@@ -1478,6 +1540,26 @@ mod tests {
         );
         assert!(renewal.applied_by(marker(5_000)));
         assert!(renewal.applied_by(marker(5_001)));
+    }
+
+    /// 0.23.0 called Wi-Fi up once its processes ran, and the start's
+    /// fetch went out before any lease: "failed to lookup address
+    /// information: Try again". Usable means the lease is applied.
+    #[test]
+    fn wifi_is_usable_once_on_with_its_lease_applied() {
+        use Power::{Off, On};
+        assert_eq!(reach(On, On, true), Reach::Usable);
+        assert_eq!(reach(On, On, false), Reach::Coming, "up, no lease yet");
+        assert_eq!(reach(On, Off, false), Reach::Coming, "still starting");
+        assert_eq!(reach(Off, On, true), Reach::SwitchedOff);
+        assert_eq!(reach(Off, Off, false), Reach::SwitchedOff);
+    }
+
+    #[test]
+    fn a_stack_without_a_lease_isnt_usable_and_its_wait_ends() {
+        let net = Net::default();
+        assert!(!net.lease_applied(), "no DHCP client at all");
+        assert!(net.await_lease(Duration::ZERO).is_err());
     }
 
     #[test]
