@@ -30,6 +30,11 @@ pub struct Config {
     /// IANA name, e.g. "America/New_York": the clock dashboard and status bar.
     #[serde(default = "defaults::timezone")]
     pub timezone: chrono_tz::Tz,
+    /// The dashboard's last forecast and radar (src/saved_sources.rs):
+    /// beside Miqat's file on the device; not a key of the file, so an
+    /// older kindil reads a newer file.
+    #[serde(skip, default = "defaults::saved_sources")]
+    pub saved_sources: PathBuf,
     /// Absent: the Settings screen shows sync as not installed.
     #[serde(default)]
     pub syncthing: Option<Syncthing>,
@@ -57,6 +62,9 @@ mod defaults {
     }
     pub fn prefs() -> PathBuf {
         "/mnt/us/kindil/prefs.toml".into()
+    }
+    pub fn saved_sources() -> PathBuf {
+        "/mnt/us/kindil/weather.json".into()
     }
     pub fn timezone() -> chrono_tz::Tz {
         chrono_tz::UTC

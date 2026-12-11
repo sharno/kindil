@@ -22,6 +22,10 @@ against them: see [Formal models](DEVELOP.md#formal-models).
 - **Home**: the [Miqat](https://github.com/sharno/miqat) prayer dashboard,
   pixel-exact under the status row, refreshed on each minute; or a large
   clock. Tap the dashboard to reveal the tab bar; it hides again after 20 s.
+  The weather and radar fetched last are kept in `/mnt/us/kindil/weather.json`:
+  a start (an update, a crash restart, a boot) shows them until its first
+  fetch lands, which waits for Wi-Fi's first lease, marked "as of" once
+  45 minutes old as always.
 - **Status row and quick panel**: every page has a slim status row (clock,
   Wi-Fi, battery; Home leaves out the clock, having a big one of its own, so
   a minute redraws none of the row). Tapping it drops a panel over the page with the front light
@@ -410,6 +414,7 @@ faster.
 | `/mnt/us/kindil/kindil.toml` | Optional settings (every key has a default) |
 | `/mnt/us/kindil/miqat.toml` | Miqat's own settings: location, prayer method |
 | `/mnt/us/kindil/prefs.toml` | Choices made on the device; safe to delete |
+| `/mnt/us/kindil/weather.json` | The last weather and radar fetched, shown at the next start; safe to delete |
 | `/mnt/us/kindil/BOOT` | Present: start kindil at boot; `standalone` inside: without Amazon's framework (see [Start at boot](#start-at-boot)) |
 | `/mnt/us/DONT_START_FRAMEWORK` | Amazon's flag to skip its framework; kindil sets and clears it for a standalone boot |
 | `/mnt/us/kindil/OVERLAYS` | Present: runtime overlays at boot (experimental; see below) |

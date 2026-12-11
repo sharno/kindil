@@ -2595,9 +2595,10 @@ impl Ctx {
         let display = self.display.clone();
         let page = crate::dashboards::page(self.orientation());
         let first_lease = self.first_lease.clone();
+        let saved = self.config.saved_sources.clone();
         std::thread::spawn(move || {
             miqat_worker(
-                &path,
+                (&path, &saved),
                 page,
                 (&weak, &display),
                 &first_lease,
@@ -2705,7 +2706,7 @@ fn full(occasion: Occasion) -> Update {
 }
 
 fn miqat_worker(
-    path: &std::path::Path,
+    (path, saved): (&std::path::Path, &std::path::Path),
     page: miqat::layout::Page,
     (weak, display): (&slint::Weak<AppWindow>, &Display),
     first_lease: &Mutex<FirstLease>,
@@ -2781,23 +2782,45 @@ fn miqat_worker(
     };
     let dozing = || display.is_dozing();
     let leased = || *lock(first_lease) == FirstLease::Over;
+    // Until its own fetch lands, what the last run fetched, stale as it
+    // is: a restart doesn't blank the weather.
+    let sources =
+        miqat::sources::Sources::restored(&config, crate::saved_sources::load(saved, &config));
+    let saved = saved.to_owned();
     run_dashboard(
         (config, page),
-        path,
+        (path, sources),
         (sender, ticks),
         (&dozing, &leased),
-        Arc::new(fetch_sources),
+        Arc::new(move |sources, config, now| fetch_sources(sources, config, now, &saved)),
         show,
     );
 }
 
-/// Fetches what is due: [`miqat::sources::Sources::refresh`].
+/// Fetches what is due ([`miqat::sources::Sources::refresh`]), and keeps
+/// what it brought at `saved`, for the next start.
 fn fetch_sources(
     sources: &mut miqat::sources::Sources,
     config: &miqat::config::Config,
     now: DateTime<Utc>,
+    saved: &std::path::Path,
 ) {
+    let fetched = |sources: &miqat::sources::Sources| {
+        (
+            sources.weather().map(|s| s.fetched_at),
+            sources.radar().map(|s| s.fetched_at),
+        )
+    };
+    let before = fetched(sources);
     sources.refresh(config, now);
+    if fetched(sources) != before {
+        if let Err(error) = crate::saved_sources::save(saved, &sources.saved(), config) {
+            crate::log!(
+                "kindil: saving the weather to {}: {error:#}",
+                saved.display()
+            );
+        }
+    }
 }
 
 /// How the dashboard worker fetches: on a copy of its sources, on a
@@ -2922,7 +2945,7 @@ impl Fetching {
 /// (Wi-Fi's first lease is applied, or was waited out).
 fn run_dashboard(
     (mut config, mut page): (miqat::config::Config, miqat::layout::Page),
-    path: &std::path::Path,
+    (path, mut sources): (&std::path::Path, miqat::sources::Sources),
     (sender, ticks): (mpsc::Sender<Tick>, &mpsc::Receiver<Tick>),
     (dozing, leased): (&dyn Fn() -> bool, &dyn Fn() -> bool),
     fetch: Fetch,
@@ -2936,7 +2959,6 @@ fn run_dashboard(
     ) -> Result<(), ()>,
 ) {
     let mut renderer = miqat::render::Renderer::new(config.display.contrast);
-    let mut sources = miqat::sources::Sources::new(&config);
     // What a fetch brought back, and for which sources: a reload to
     // another place drops what was fetched for the old one.
     let fetched: Arc<Mutex<Option<(u64, miqat::sources::Sources)>>> = Arc::default();
@@ -3266,9 +3288,10 @@ mod tests {
                     started.fetch_add(1, Ordering::AcqRel);
                     let _ = lock(&released).recv();
                 };
+                let sources = miqat::sources::Sources::new(&config);
                 run_dashboard(
                     (config, crate::dashboards::page(Orientation::Portrait)),
-                    std::path::Path::new("miqat.toml"),
+                    (std::path::Path::new("miqat.toml"), sources),
                     (sender, &receiver),
                     (&|| true, &move || leased),
                     Arc::new(fetch),
