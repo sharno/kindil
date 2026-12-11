@@ -22,8 +22,9 @@ use std::time::Duration;
 
 /// How long kindil keeps retrying its Wi-Fi at start (a slow driver).
 const WIFI_START: Duration = Duration::from_secs(180);
-/// How long the start's clock sync waits for Wi-Fi to have an address.
-const CLOCK_SYNC_WAIT: Duration = Duration::from_secs(120);
+/// How long the start waits for Wi-Fi's first lease, the start's retries
+/// included, before going online regardless.
+const FIRST_LEASE_WAIT: Duration = Duration::from_secs(240);
 /// The charger driver's switch: writing `0` stops charging (and the driver's
 /// own end of charge with it), `1` sets the charge current again
 /// (src/power.rs). Reads `1` while plugged in and charging or stopped full
@@ -462,10 +463,7 @@ impl Host for KindleHost {
         std::thread::spawn(move || usb_drive(&*deliver, &released));
         let net = self.net.clone();
         let networks = self.networks.clone();
-        std::thread::spawn(move || {
-            start_wifi(&net, &networks);
-            sync_clock_once_online(&net);
-        });
+        std::thread::spawn(move || start_wifi(&net, &networks));
         // kindil's own SSH server (src/ssh.rs), beside USBNetwork's for now.
         crate::ssh::start();
     }
@@ -524,6 +522,10 @@ impl Host for KindleHost {
 
     fn sync_clock(&self) -> anyhow::Result<Option<crate::clock::Correction>> {
         crate::clock::sync()
+    }
+
+    fn await_first_lease(&self) -> anyhow::Result<()> {
+        self.net.await_lease(FIRST_LEASE_WAIT)
     }
 
     fn restart(&self) -> anyhow::Result<()> {
@@ -819,24 +821,6 @@ fn start_wifi(net: &Arc<Net>, networks: &Mutex<Networks>) {
                 return;
             }
         }
-    }
-}
-
-/// At start: once Wi-Fi has an address, sets the clock from network time
-/// (Amazon's services, which did, are stopped). Later, each online doze
-/// wake and each wake from sleep does it again (src/ui.rs).
-fn sync_clock_once_online(net: &Net) {
-    let since = std::time::Instant::now();
-    while since.elapsed() < CLOCK_SYNC_WAIT && net.power() == Power::On {
-        if let Ok((Link::Associated { ip: Some(_), .. }, _)) = net.link() {
-            match crate::clock::sync() {
-                Ok(Some(correction)) => crate::log!("kindil: {correction}"),
-                Ok(None) => crate::log!("kindil: clock: right by network time"),
-                Err(error) => crate::log!("kindil: clock: {error:#}"),
-            }
-            return;
-        }
-        std::thread::sleep(Duration::from_secs(2));
     }
 }
 

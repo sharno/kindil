@@ -100,13 +100,15 @@ impl Cli {
     }
 }
 
-/// Simulated runs never write next to the device's real preferences.
+/// Simulated runs never write next to the device's real preferences, or
+/// its saved weather.
 fn scratch_prefs(cli: &Cli, config: Config, dir: &std::path::Path) -> Config {
     Config {
         prefs: cli
             .prefs
             .clone()
             .unwrap_or_else(|| dir.join("kindil-prefs.toml")),
+        saved_sources: dir.join("kindil-weather.json"),
         ..config
     }
 }

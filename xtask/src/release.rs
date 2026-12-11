@@ -5,6 +5,10 @@
 //! release's tag. On the Kindle the release installs itself: its binary,
 //! uploaded beside the bundle, runs `kindil install` (src/install.rs), which
 //! rolls back unless kindil comes back up with its Wi-Fi.
+//!
+//! First, the release's commit must have passed CI and its Release run
+//! (GitHub's API, with `GH_TOKEN` if set): a release whose tests failed
+//! never reaches the Kindle. Runs still going are waited for.
 use crate::device::Device;
 use anyhow::{bail, ensure, Context};
 use sha2::{Digest, Sha256};
@@ -18,6 +22,133 @@ const LOG: &str = "/var/local/kindil/deploy.log";
 /// How long `kindil install` gets to show it runs: a line in the log, or
 /// still running.
 const LAUNCH: Duration = Duration::from_secs(30);
+/// The workflows a release's commit must have passed, by their files.
+const REQUIRED: [&str; 2] = [".github/workflows/ci.yml", ".github/workflows/release.yml"];
+/// How often, and how long, runs still going are asked about again: CI
+/// takes up to its 40 minutes.
+const RUNS_POLL: Duration = Duration::from_secs(30);
+const RUNS_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// A workflow run, as GitHub's API lists it.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Run {
+    pub id: u64,
+    pub name: String,
+    /// The workflow's file.
+    pub path: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub html_url: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Runs {
+    workflow_runs: Vec<Run>,
+}
+
+/// Where a run is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Succeeded,
+    /// Completed otherwise: failure, cancelled, timed_out and the like.
+    Failed(String),
+    /// Queued, in progress, waiting.
+    Going(String),
+}
+
+impl Run {
+    pub fn outcome(&self) -> Outcome {
+        match (self.status.as_str(), self.conclusion.as_deref()) {
+            ("completed", Some("success")) => Outcome::Succeeded,
+            ("completed", conclusion) => Outcome::Failed(conclusion.unwrap_or("none").to_owned()),
+            (status, _) => Outcome::Going(status.to_owned()),
+        }
+    }
+}
+
+/// The verdict on a release's commit, from its runs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Passed,
+    /// Some still going, none failed: these.
+    Going(Vec<String>),
+    /// Missing or failed: why, one line each.
+    Failed(Vec<String>),
+}
+
+/// Each [`REQUIRED`] workflow's latest run among `runs` (one commit's)
+/// must have succeeded.
+pub fn verdict(runs: &[Run]) -> Verdict {
+    let latest = |path: &str| runs.iter().filter(|r| r.path == path).max_by_key(|r| r.id);
+    let (failed, going): (Vec<String>, Vec<String>) =
+        REQUIRED
+            .iter()
+            .fold((Vec::new(), Vec::new()), |(mut failed, mut going), path| {
+                match latest(path).map(|run| (run, run.outcome())) {
+                    None => failed.push(format!("{path}: no run")),
+                    Some((_, Outcome::Succeeded)) => {}
+                    Some((run, Outcome::Failed(conclusion))) => {
+                        failed.push(format!("{}: {conclusion}, {}", run.name, run.html_url))
+                    }
+                    Some((run, Outcome::Going(status))) => {
+                        going.push(format!("{}: {status}, {}", run.name, run.html_url))
+                    }
+                }
+                (failed, going)
+            });
+    match (failed.is_empty(), going.is_empty()) {
+        (false, _) => Verdict::Failed(failed),
+        (true, false) => Verdict::Going(going),
+        (true, true) => Verdict::Passed,
+    }
+}
+
+/// The workflow runs of `commit`.
+fn runs(commit: &str) -> anyhow::Result<Vec<Run>> {
+    let url =
+        format!("https://api.github.com/repos/{REPO}/actions/runs?head_sha={commit}&per_page=100");
+    let request = ureq::get(&url).header("Accept", "application/vnd.github+json");
+    let request = match std::env::var("GH_TOKEN") {
+        Ok(token) if !token.is_empty() => {
+            request.header("Authorization", format!("Bearer {token}"))
+        }
+        _ => request,
+    };
+    let body = request
+        .call()
+        .with_context(|| format!("GET {url}"))?
+        .body_mut()
+        .read_to_string()?;
+    let runs: Runs = serde_json::from_str(&body).context("GitHub's workflow runs")?;
+    Ok(runs.workflow_runs)
+}
+
+/// Fails unless `v<version>`'s commit passed CI and its Release run;
+/// waits while they are still going.
+fn passed(root: &Path, version: &str) -> anyhow::Result<()> {
+    let commit = tagged_commit(root, version)?;
+    let since = Instant::now();
+    loop {
+        match verdict(&runs(&commit)?) {
+            Verdict::Passed => {
+                println!("v{version} ({commit:.7}) passed CI and its Release run");
+                return Ok(());
+            }
+            Verdict::Failed(why) => {
+                bail!("v{version} ({commit:.7}) didn't pass:\n{}", why.join("\n"))
+            }
+            Verdict::Going(going) if since.elapsed() < RUNS_WAIT => {
+                println!("waiting for v{version} ({commit:.7}): {}", going.join("; "));
+                std::thread::sleep(RUNS_POLL);
+            }
+            Verdict::Going(going) => bail!(
+                "v{version} ({commit:.7}) still not done after {} minutes: {}",
+                RUNS_WAIT.as_secs() / 60,
+                going.join("; ")
+            ),
+        }
+    }
+}
 
 /// A release's binary, its signature checked.
 pub struct Binary {
@@ -53,22 +184,44 @@ pub fn fetch(version: &str) -> anyhow::Result<Binary> {
     })
 }
 
-/// The launcher files at `v<version>`, as `git archive` gives them; fetches
-/// the tag first if this clone lacks it (releases are tagged on GitHub).
-fn launcher_files(root: &Path, version: &str) -> anyhow::Result<Vec<u8>> {
+fn git(root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("git").arg("-C").arg(root).args(args).output()
+}
+
+/// The tag `v<version>`, fetched first if this clone lacks it (releases
+/// are tagged on GitHub).
+fn tag(root: &Path, version: &str) -> anyhow::Result<String> {
     let tag = format!("v{version}");
-    let git = |args: &[&str]| Command::new("git").arg("-C").arg(root).args(args).output();
-    if !git(&["rev-parse", "-q", "--verify", &format!("refs/tags/{tag}")])?
-        .status
-        .success()
+    if !git(
+        root,
+        &["rev-parse", "-q", "--verify", &format!("refs/tags/{tag}")],
+    )?
+    .status
+    .success()
     {
         let refspec = format!("refs/tags/{tag}:refs/tags/{tag}");
         ensure!(
-            git(&["fetch", "-q", "origin", &refspec])?.status.success(),
+            git(root, &["fetch", "-q", "origin", &refspec])?
+                .status
+                .success(),
             "can't fetch {tag}"
         );
     }
-    let archive = git(&["archive", &tag, "kindle/extensions"])?;
+    Ok(tag)
+}
+
+/// The commit `v<version>` tags.
+fn tagged_commit(root: &Path, version: &str) -> anyhow::Result<String> {
+    let tag = tag(root, version)?;
+    let parsed = git(root, &["rev-parse", &format!("{tag}^{{commit}}")])?;
+    ensure!(parsed.status.success(), "git rev-parse {tag} failed");
+    Ok(String::from_utf8(parsed.stdout)?.trim().to_owned())
+}
+
+/// The launcher files at `v<version>`, as `git archive` gives them.
+fn launcher_files(root: &Path, version: &str) -> anyhow::Result<Vec<u8>> {
+    let tag = tag(root, version)?;
+    let archive = git(root, &["archive", &tag, "kindle/extensions"])?;
     ensure!(archive.status.success(), "git archive {tag} failed");
     Ok(archive.stdout)
 }
@@ -140,6 +293,7 @@ pub fn install(
     hours: u64,
 ) -> anyhow::Result<()> {
     let device = Device::from_env()?;
+    passed(root, version)?;
     let new = fetch(version)?;
     let (bundle, sum) = bundle(&launcher_files(root, version)?, &new.bytes)?;
     let work = tempdir()?;
@@ -260,6 +414,75 @@ fn write(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<std::path::Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GitHub's runs of one commit, as `runs` decodes them: newest first.
+    fn decoded(json: &str) -> Vec<Run> {
+        serde_json::from_str::<Runs>(json).unwrap().workflow_runs
+    }
+
+    fn run(id: u64, workflow: &str, status: &str, conclusion: Option<&str>) -> String {
+        let (name, path) = match workflow {
+            "ci" => ("CI", ".github/workflows/ci.yml"),
+            _ => ("Release", ".github/workflows/release.yml"),
+        };
+        let conclusion = conclusion.map_or("null".into(), |c| format!("\"{c}\""));
+        format!(
+            r#"{{"id":{id},"name":"{name}","path":"{path}","event":"push","status":"{status}",
+               "conclusion":{conclusion},"html_url":"https://github.com/x/{id}","run_attempt":1}}"#
+        )
+    }
+
+    fn runs_of(runs: &[String]) -> Vec<Run> {
+        decoded(&format!(
+            r#"{{"total_count":{},"workflow_runs":[{}]}}"#,
+            runs.len(),
+            runs.join(",")
+        ))
+    }
+
+    /// 0.23.0's CI timed out on ARM while a shell loop of `gh run watch`
+    /// went on to `cargo xtask release` regardless: the release now asks
+    /// GitHub itself.
+    #[test]
+    fn a_release_needs_its_commits_ci_and_release_runs_to_have_passed() {
+        let ok = |id, w| run(id, w, "completed", Some("success"));
+        assert_eq!(
+            verdict(&runs_of(&[ok(2, "release"), ok(1, "ci")])),
+            Verdict::Passed
+        );
+        // The timeout cancels the job: cancelled.
+        let timed_out = runs_of(&[
+            ok(2, "release"),
+            run(1, "ci", "completed", Some("cancelled")),
+        ]);
+        assert_eq!(
+            verdict(&timed_out),
+            Verdict::Failed(vec!["CI: cancelled, https://github.com/x/1".into()])
+        );
+        let going = runs_of(&[ok(2, "release"), run(1, "ci", "in_progress", None)]);
+        assert_eq!(
+            verdict(&going),
+            Verdict::Going(vec!["CI: in_progress, https://github.com/x/1".into()])
+        );
+        // A failure is final, whatever else still runs.
+        let both = runs_of(&[
+            run(2, "release", "completed", Some("failure")),
+            run(1, "ci", "queued", None),
+        ]);
+        assert!(matches!(verdict(&both), Verdict::Failed(why) if why.len() == 1));
+        assert_eq!(
+            verdict(&runs_of(&[ok(1, "ci")])),
+            Verdict::Failed(vec![".github/workflows/release.yml: no run".into()])
+        );
+        assert!(matches!(verdict(&[]), Verdict::Failed(why) if why.len() == 2));
+        // The latest run of a workflow counts: a run again that passed.
+        let again = runs_of(&[
+            ok(3, "ci"),
+            ok(2, "release"),
+            run(1, "ci", "completed", Some("failure")),
+        ]);
+        assert_eq!(verdict(&again), Verdict::Passed);
+    }
 
     #[test]
     fn rejects_a_signature_that_doesnt_match() {

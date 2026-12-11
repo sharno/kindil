@@ -327,6 +327,26 @@ enum Worker {
     Started(mpsc::Sender<Tick>),
 }
 
+/// How Wi-Fi is made usable before going online.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Join {
+    /// Up and on its network all along.
+    Up,
+    /// Back from a park or a suspend: join again, and renew the lease.
+    Rejoin,
+    /// Just started: its first lease, applied.
+    FirstLease,
+}
+
+/// Where the start is with Wi-Fi's first lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstLease {
+    /// Not applied yet: a fetch would only fail to look its server up.
+    Awaited,
+    /// Applied, or waited out (Wi-Fi off, or no lease in time).
+    Over,
+}
+
 /// What the dashboard worker does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tick {
@@ -421,6 +441,9 @@ struct Ctx {
     /// Steps of the clock from network time not yet applied to the doze's
     /// schedule ([`Ctx::apply_clock_steps`]); the workers that sync add them.
     clock_steps: Arc<Mutex<chrono::TimeDelta>>,
+    /// Whether the start has waited out Wi-Fi's first lease; the dashboard
+    /// worker's own minute clock fetches only after it.
+    first_lease: Arc<Mutex<FirstLease>>,
     now: fn() -> DateTime<Utc>,
     /// The clock's and status bar's zone: kindil.toml's, until Settings →
     /// Location changes it.
@@ -635,6 +658,7 @@ impl App {
             suspends: crate::suspend::Gate::default(),
             ledger,
             clock_steps: Arc::new(Mutex::new(chrono::TimeDelta::zero())),
+            first_lease: Arc::new(Mutex::new(FirstLease::Awaited)),
             timezone: Arc::new(Mutex::new(timezone)),
             finding: Arc::default(),
         };
@@ -689,6 +713,17 @@ impl App {
         if self.window.global::<Kindil>().get_dashboard() == DashboardKind::Miqat {
             self.ctx.start_miqat();
         }
+        // The clock and the dashboard's first fetch, once Wi-Fi's first
+        // lease is applied: the start brings Wi-Fi up meanwhile
+        // (src/kindle.rs), and only the lease gives lookups a resolver.
+        let (first_lease, ticks) = (self.ctx.first_lease.clone(), self.ctx.miqat_ticks());
+        self.ctx.online(Join::FirstLease, move |_| {
+            *lock(&first_lease) = FirstLease::Over;
+            // A dashboard started since fetches on its next minute.
+            if let Some(ticks) = ticks {
+                let _ = ticks.send(Tick::Fetch(None));
+            }
+        });
         if self.ctx.state.borrow().store.prefs.sync == Power::On {
             self.ctx.toggle_sync();
         }
@@ -1646,25 +1681,26 @@ impl Ctx {
     /// from network time; `then` runs on the UI thread with the outcome.
     fn reconnect_wifi(&self, then: impl FnOnce(Result<(), ()>) + Send + 'static) {
         self.state.borrow_mut().wifi_parked = false;
-        self.online(true, then);
+        self.online(Join::Rejoin, then);
     }
 
-    /// Online, after bringing Wi-Fi back if `reconnect`: first the clock
-    /// from network time, so the fetch and its frame have the right time;
+    /// Online, once Wi-Fi is usable (`join`): first the clock from
+    /// network time, so the fetch and its frame have the right time;
     /// `then` runs on the UI thread with whether Wi-Fi is up.
-    fn online(&self, reconnect: bool, then: impl FnOnce(Result<(), ()>) + Send + 'static) {
+    fn online(&self, join: Join, then: impl FnOnce(Result<(), ()>) + Send + 'static) {
         let ledger = self.ledger.clone();
         let steps = self.clock_steps.clone();
         self.background(
             move |host| {
                 let since = Instant::now();
-                let up = match reconnect {
-                    // Returns once the lease is applied: the sync finds
-                    // the route and the name servers.
-                    true => host.reconnect_wifi(),
-                    false => Ok(()),
+                // Each returns once the lease is applied: the sync and the
+                // fetch find the route and the name servers.
+                let up = match join {
+                    Join::Up => Ok(()),
+                    Join::Rejoin => host.reconnect_wifi(),
+                    Join::FirstLease => host.await_first_lease(),
                 };
-                let rejoined = since.elapsed();
+                let reached = since.elapsed();
                 if up.is_ok() {
                     match host.sync_clock() {
                         Ok(Some(correction)) => {
@@ -1672,24 +1708,29 @@ impl Ctx {
                             lock(&ledger).clock_corrected(correction);
                             *lock(&steps) += correction.delta();
                         }
+                        Ok(None) if join == Join::FirstLease => {
+                            crate::log!("kindil: clock: right by network time");
+                        }
                         Ok(None) => {}
                         Err(error) => crate::log!("kindil: clock: {error:#}"),
                     }
                 }
                 crate::log!(
                     "kindil: online: Wi-Fi {} in {:.1} s, clock {:.1} s more",
-                    match (reconnect, &up) {
-                        (false, _) => "was up",
-                        (true, Ok(())) => "back",
-                        (true, Err(_)) => "not back",
+                    match (join, &up) {
+                        (Join::Up, _) => "was up",
+                        (Join::Rejoin, Ok(())) => "back",
+                        (Join::Rejoin, Err(_)) => "not back",
+                        (Join::FirstLease, Ok(())) => "leased",
+                        (Join::FirstLease, Err(_)) => "not leased",
                     },
-                    rejoined.as_secs_f64(),
-                    (since.elapsed() - rejoined).as_secs_f64()
+                    reached.as_secs_f64(),
+                    (since.elapsed() - reached).as_secs_f64()
                 );
                 up
             },
             move |_, result| {
-                then(result.map_err(|error| crate::log!("kindil: reconnect Wi-Fi: {error}")));
+                then(result.map_err(|error| crate::log!("kindil: Wi-Fi: {error}")));
             },
         );
     }
@@ -1770,7 +1811,7 @@ impl Ctx {
                 if parked {
                     self.reconnect_wifi(fetch);
                 } else {
-                    self.online(false, fetch);
+                    self.online(Join::Up, fetch);
                 }
             }
         }
@@ -2553,7 +2594,17 @@ impl Ctx {
         let weak = self.weak.clone();
         let display = self.display.clone();
         let page = crate::dashboards::page(self.orientation());
-        std::thread::spawn(move || miqat_worker(&path, page, &weak, &display, (sender, &ticks)));
+        let first_lease = self.first_lease.clone();
+        let saved = self.config.saved_sources.clone();
+        std::thread::spawn(move || {
+            miqat_worker(
+                (&path, &saved),
+                page,
+                (&weak, &display),
+                &first_lease,
+                (sender, &ticks),
+            )
+        });
     }
 }
 
@@ -2655,10 +2706,10 @@ fn full(occasion: Occasion) -> Update {
 }
 
 fn miqat_worker(
-    path: &std::path::Path,
+    (path, saved): (&std::path::Path, &std::path::Path),
     page: miqat::layout::Page,
-    weak: &slint::Weak<AppWindow>,
-    display: &Display,
+    (weak, display): (&slint::Weak<AppWindow>, &Display),
+    first_lease: &Mutex<FirstLease>,
     (sender, ticks): (mpsc::Sender<Tick>, &mpsc::Receiver<Tick>),
 ) {
     let Some(config) = load_miqat(path, weak, ticks) else {
@@ -2730,23 +2781,46 @@ fn miqat_worker(
         .map_err(drop)
     };
     let dozing = || display.is_dozing();
+    let leased = || *lock(first_lease) == FirstLease::Over;
+    // Until its own fetch lands, what the last run fetched, stale as it
+    // is: a restart doesn't blank the weather.
+    let sources =
+        miqat::sources::Sources::restored(&config, crate::saved_sources::load(saved, &config));
+    let saved = saved.to_owned();
     run_dashboard(
         (config, page),
-        path,
+        (path, sources),
         (sender, ticks),
-        &dozing,
-        Arc::new(fetch_sources),
+        (&dozing, &leased),
+        Arc::new(move |sources, config, now| fetch_sources(sources, config, now, &saved)),
         show,
     );
 }
 
-/// Fetches what is due: [`miqat::sources::Sources::refresh`].
+/// Fetches what is due ([`miqat::sources::Sources::refresh`]), and keeps
+/// what it brought at `saved`, for the next start.
 fn fetch_sources(
     sources: &mut miqat::sources::Sources,
     config: &miqat::config::Config,
     now: DateTime<Utc>,
+    saved: &std::path::Path,
 ) {
+    let fetched = |sources: &miqat::sources::Sources| {
+        (
+            sources.weather().map(|s| s.fetched_at),
+            sources.radar().map(|s| s.fetched_at),
+        )
+    };
+    let before = fetched(sources);
     sources.refresh(config, now);
+    if fetched(sources) != before {
+        if let Err(error) = crate::saved_sources::save(saved, &sources.saved(), config) {
+            crate::log!(
+                "kindil: saving the weather to {}: {error:#}",
+                saved.display()
+            );
+        }
+    }
 }
 
 /// How the dashboard worker fetches: on a copy of its sources, on a
@@ -2866,12 +2940,14 @@ impl Fetching {
 
 /// The dashboard worker's loop: renders what each tick asks for through
 /// `show` (which fails once the window is gone), fetching with `fetch` on
-/// a thread that reports back as [`Tick::Fetched`] through `sender`.
+/// a thread that reports back as [`Tick::Fetched`] through `sender`. Its
+/// own minute clock runs while not `dozing`, and fetches once `leased`
+/// (Wi-Fi's first lease is applied, or was waited out).
 fn run_dashboard(
     (mut config, mut page): (miqat::config::Config, miqat::layout::Page),
-    path: &std::path::Path,
+    (path, mut sources): (&std::path::Path, miqat::sources::Sources),
     (sender, ticks): (mpsc::Sender<Tick>, &mpsc::Receiver<Tick>),
-    dozing: &dyn Fn() -> bool,
+    (dozing, leased): (&dyn Fn() -> bool, &dyn Fn() -> bool),
     fetch: Fetch,
     mut show: impl FnMut(
         &miqat::config::Config,
@@ -2883,14 +2959,18 @@ fn run_dashboard(
     ) -> Result<(), ()>,
 ) {
     let mut renderer = miqat::render::Renderer::new(config.display.contrast);
-    let mut sources = miqat::sources::Sources::new(&config);
     // What a fetch brought back, and for which sources: a reload to
     // another place drops what was fetched for the old one.
     let fetched: Arc<Mutex<Option<(u64, miqat::sources::Sources)>>> = Arc::default();
     let mut generation = 0_u64;
     let mut fetching = Fetching::Idle;
-    // The first paint comes before any network: the fetch is on its way.
-    let mut tick = Tick::Fetch(None);
+    // The first paint comes before any network: the fetch is on its way
+    // once Wi-Fi has its first lease.
+    let own_minute = || match leased() {
+        true => Tick::Fetch(None),
+        false => Tick::Draw(None),
+    };
+    let mut tick = own_minute();
     loop {
         let now = Utc::now();
         // A doze wake's fetch (drawn at once if nothing is due), or a
@@ -2957,7 +3037,7 @@ fn run_dashboard(
                 // Dozing, wakes ask for draws and fetches: this clock only
                 // runs while the device is up, and Wi-Fi is parked.
                 Err(mpsc::RecvTimeoutError::Timeout) if dozing() => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => break Tick::Fetch(None),
+                Err(mpsc::RecvTimeoutError::Timeout) => break own_minute(),
                 // The worker keeps a sender for its fetches: never, as
                 // long as the worker runs.
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -3187,6 +3267,11 @@ mod tests {
 
     impl DashboardWorker {
         fn start() -> Self {
+            Self::started(true)
+        }
+
+        /// A dashboard worker, Wi-Fi's first lease `leased` or not.
+        fn started(leased: bool) -> Self {
             let config: miqat::config::Config =
                 toml::from_str(include_str!("../examples/miqat.toml")).unwrap();
             let (ticks, receiver) = mpsc::channel();
@@ -3203,11 +3288,12 @@ mod tests {
                     started.fetch_add(1, Ordering::AcqRel);
                     let _ = lock(&released).recv();
                 };
+                let sources = miqat::sources::Sources::new(&config);
                 run_dashboard(
                     (config, crate::dashboards::page(Orientation::Portrait)),
-                    std::path::Path::new("miqat.toml"),
+                    (std::path::Path::new("miqat.toml"), sources),
                     (sender, &receiver),
-                    &|| true,
+                    (&|| true, &move || leased),
                     Arc::new(fetch),
                     |_, _, (_, page), wake, asked, occasion| {
                         drew.send((wake, asked, occasion, page)).map_err(drop)
@@ -3234,6 +3320,35 @@ mod tests {
         fn next_page(&self) -> Option<(Option<u64>, Draw, Occasion, miqat::layout::Page)> {
             self.drawn.recv_timeout(Duration::from_secs(5)).ok()
         }
+    }
+
+    /// 0.23.0 fetched as the worker started, before Wi-Fi had a lease, and
+    /// nothing fetched again when it came: "Weather unavailable" for
+    /// minutes. Before the lease the worker only draws; the start's
+    /// fetch follows the lease.
+    #[test]
+    fn the_first_fetch_waits_for_wifis_first_lease() {
+        let worker = DashboardWorker::started(false);
+        assert_eq!(
+            worker.next_drawn(),
+            Some((None, Draw::Full, Occasion::Clock)),
+            "the first paint"
+        );
+        assert_eq!(worker.fetches.load(Ordering::Acquire), 0);
+        // What the start sends once the lease is applied.
+        worker.ticks.send(Tick::Fetch(None)).unwrap();
+        assert_eq!(
+            worker.next(),
+            Some((None, Draw::Full)),
+            "the minute, meanwhile"
+        );
+        worker.release.send(()).unwrap();
+        assert_eq!(
+            worker.next_drawn(),
+            Some((None, Draw::Full, Occasion::Fetch)),
+            "the fetched frame"
+        );
+        assert_eq!(worker.fetches.load(Ordering::Acquire), 1);
     }
 
     /// The panel turned: the worker draws the turned page in full at once,

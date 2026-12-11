@@ -34,6 +34,7 @@ pub mod prayer;
 pub mod prefs;
 pub mod preview;
 pub mod reader;
+pub mod saved_sources;
 pub mod signals;
 pub mod ssh;
 pub mod ssh_keys;
