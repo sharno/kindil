@@ -727,8 +727,9 @@ impl Emulator {
                 anyhow::Ok(())
             })
         };
-        // Upright: the Settings tab, its Display row, "Turned left".
-        taps(&[(663, 978), (380, 195), (260, 595)])?;
+        // Upright: a tap on the dashboard shows the tab bar, then the
+        // Settings tab, its Display row, "Turned left".
+        taps(&[(380, 500), (663, 978), (380, 195), (260, 595)])?;
         let turned = saved()?;
         ensure!(
             turned == "orientation = \"landscape-left\"",
@@ -739,9 +740,10 @@ impl Emulator {
         taps(&[(46, 128)])?;
         self.wait_panel(Duration::from_secs(120))?;
         self.screenshot(&out.join("turned.png"))?;
-        // The Settings tab (896, 712), the index's Display row (250, 195),
-        // "Upright" (134, 237), then Home upright.
-        taps(&[(46, 896), (563, 250), (521, 134), (95, 978)])?;
+        // The dashboard (512, 400) for the tab bar, the Settings tab
+        // (896, 712), the index's Display row (250, 195), "Upright"
+        // (134, 237), then Home upright.
+        taps(&[(358, 512), (46, 896), (563, 250), (521, 134), (95, 978)])?;
         let upright = saved()?;
         ensure!(
             upright == "orientation = \"portrait\"",
