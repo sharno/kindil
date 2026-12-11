@@ -13,9 +13,12 @@ permissions:
   # cache-nix-action deletes the store archives a newer one replaced.
   actions: write
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # A release takes the device binary from main's run of its commit: main's
-  # runs finish, other refs' give way to a newer push.
+  # A release takes the device binary from main's run of its commit: every
+  # commit on main gets its own group, since one group keeps only one run
+  # pending and cancels the older pending one even without
+  # cancel-in-progress (0.24.0's run was lost that way). Other refs' runs
+  # give way to a newer push.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   lint:
