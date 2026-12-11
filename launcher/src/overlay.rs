@@ -543,6 +543,11 @@ mod framework {
         for path in ["local", "local/java", "local/java/f", "log", "log/m", "run"] {
             assert_eq!(mode(&var.join(path)), mode(&stock.join(path)), "{path}");
         }
+        // macOS clears a directory's setgid bit when its owner isn't in its
+        // group (a temp dir's is wheel): the comparison with Amazon's loop
+        // above holds there, the setgid bit only where the Kindle's kernel
+        // keeps it.
+        #[cfg(target_os = "linux")]
         assert_eq!(mode(&var.join("local/java")), 0o2770);
         assert_eq!(mode(&stock.join("local/kindil/state")), 0o660, "Amazon's");
     }
