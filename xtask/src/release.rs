@@ -70,9 +70,9 @@ impl Run {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Passed,
-    /// Some still going, none failed: these.
+    /// Some still going or not yet started, none failed: these.
     Going(Vec<String>),
-    /// Missing or failed: why, one line each.
+    /// Failed: why, one line each.
     Failed(Vec<String>),
 }
 
@@ -85,7 +85,9 @@ pub fn verdict(runs: &[Run]) -> Verdict {
             .iter()
             .fold((Vec::new(), Vec::new()), |(mut failed, mut going), path| {
                 match latest(path).map(|run| (run, run.outcome())) {
-                    None => failed.push(format!("{path}: no run")),
+                    // Runs register seconds after the push or the release:
+                    // not there yet is waited for, within RUNS_WAIT.
+                    None => going.push(format!("{path}: not started")),
                     Some((_, Outcome::Succeeded)) => {}
                     Some((run, Outcome::Failed(conclusion))) => {
                         failed.push(format!("{}: {conclusion}, {}", run.name, run.html_url))
@@ -470,11 +472,12 @@ mod tests {
             run(1, "ci", "queued", None),
         ]);
         assert!(matches!(verdict(&both), Verdict::Failed(why) if why.len() == 1));
+        // 0.24.0: asked right after the push, neither run had registered.
         assert_eq!(
             verdict(&runs_of(&[ok(1, "ci")])),
-            Verdict::Failed(vec![".github/workflows/release.yml: no run".into()])
+            Verdict::Going(vec![".github/workflows/release.yml: not started".into()])
         );
-        assert!(matches!(verdict(&[]), Verdict::Failed(why) if why.len() == 2));
+        assert!(matches!(verdict(&[]), Verdict::Going(why) if why.len() == 2));
         // The latest run of a workflow counts: a run again that passed.
         let again = runs_of(&[
             ok(3, "ci"),
