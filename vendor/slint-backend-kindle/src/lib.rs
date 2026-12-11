@@ -29,7 +29,9 @@ use slint::platform::software_renderer::MinimalSoftwareWindow;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+pub use panel_rotation::Rotation;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,7 +69,7 @@ pub struct KindleBackend<State = NoSchedule> {
     wake_schedule: Arc<Mutex<Option<WakeSchedule>>>,
     on_wake: OnWakeCallback,
     black_and_white: Arc<AtomicBool>,
-    rotation: Arc<AtomicU32>,
+    rotation: Arc<AtomicU8>,
     full_refresh: Arc<AtomicBool>,
     touches: Arc<AtomicU64>,
     motion: Arc<AtomicBool>,
@@ -102,13 +104,18 @@ impl<State> KindleBackend<State> {
         self.black_and_white.store(enabled, Ordering::Relaxed);
     }
 
-    /// Rotate the UI by 0, 90, 180 or 270 degrees relative to the starting orientation.
-    pub fn set_rotation(&self, degrees: u32) {
-        assert!(
-            degrees.is_multiple_of(90),
-            "rotation must be a multiple of 90 degrees, got {degrees}"
-        );
-        self.rotation.store(degrees % 360, Ordering::Relaxed);
+    /// Turn the UI on the panel, relative to the starting orientation: the
+    /// window takes the turned size and touches follow (kindil patch: a
+    /// typed turn, the same definition for display and touch).
+    pub fn set_rotation(&self, rotation: Rotation) {
+        store_rotation(&self.rotation, rotation);
+    }
+
+    /// [`set_rotation`](Self::set_rotation) as a handle an app can keep:
+    /// the next frame is drawn turned. kindil patch.
+    pub fn rotator(&self) -> impl Fn(Rotation) + Send + Sync + 'static {
+        let rotation = self.rotation.clone();
+        move |turn| store_rotation(&rotation, turn)
     }
 
     /// Flash the whole panel (GC16, full update) on the next frame.
@@ -238,7 +245,7 @@ pub fn install(font_data: &[u8]) -> Result<KindleBackend, slint::PlatformError> 
     let wake_schedule = Arc::new(Mutex::new(None));
     let on_wake: OnWakeCallback = Rc::new(RefCell::new(None));
     let black_and_white = Arc::new(AtomicBool::new(false));
-    let rotation = Arc::new(AtomicU32::new(0));
+    let rotation = Arc::new(AtomicU8::new(0));
     let full_refresh = Arc::new(AtomicBool::new(false));
     let touches = Arc::new(AtomicU64::new(0));
     let motion = Arc::new(AtomicBool::new(false));
@@ -269,6 +276,16 @@ pub fn install(font_data: &[u8]) -> Result<KindleBackend, slint::PlatformError> 
         frames,
         _state: PhantomData,
     })
+}
+
+/// A rotation as the atomic the event loop reads it from: its quarter
+/// turns.
+fn store_rotation(atomic: &AtomicU8, rotation: Rotation) {
+    atomic.store(rotation.quarters(), Ordering::Relaxed);
+}
+
+pub(crate) fn load_rotation(atomic: &AtomicU8) -> Rotation {
+    Rotation::of_quarters(atomic.load(Ordering::Relaxed))
 }
 
 /// Blocks until the e-ink controller has finished the last update sent to

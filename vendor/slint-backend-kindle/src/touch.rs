@@ -1,3 +1,4 @@
+use panel_rotation::{Point, Rotation, Size};
 use slint::LogicalPosition;
 use slint::platform::software_renderer::MinimalSoftwareWindow;
 use slint::platform::{PointerEventButton, WindowEvent};
@@ -69,7 +70,7 @@ pub(crate) struct TouchInput {
     screen_width: f32,
     screen_height: f32,
     /// Rotation the panel is currently drawn with, handed over on each poll.
-    rotation: u32,
+    rotation: Rotation,
     /// Maximum raw X value reported by the touch controller (from EVIOCGABS).
     max_x: f32,
     /// Maximum raw Y value reported by the touch controller (from EVIOCGABS).
@@ -126,7 +127,7 @@ impl TouchInput {
             pressed: false,
             screen_width: screen_width as f32,
             screen_height: screen_height as f32,
-            rotation: 0,
+            rotation: Rotation::None,
             max_x,
             max_y,
         })
@@ -180,7 +181,7 @@ impl TouchInput {
     }
 
     /// Read any waiting touch events and forward them to the window as pointer events.
-    pub(crate) fn poll(&mut self, window: &MinimalSoftwareWindow, rotation: u32) {
+    pub(crate) fn poll(&mut self, window: &MinimalSoftwareWindow, rotation: Rotation) {
         self.rotation = rotation;
         while let Some(event) = self.read_event() {
             match (event.kind, event.code) {
@@ -269,13 +270,11 @@ impl TouchInput {
     /// Only the app's rotation is undone, not the launch offset: when the
     /// framework has flipped the display it already flips touch but not pixels.
     fn logical_position(&self) -> LogicalPosition {
-        let (x, y) = undo_rotation(
-            self.x,
-            self.y,
-            self.screen_width,
-            self.screen_height,
-            self.rotation,
-        );
+        let panel = Size {
+            width: self.screen_width as u32,
+            height: self.screen_height as u32,
+        };
+        let Point { x, y } = self.rotation.to_window(panel, Point { x: self.x, y: self.y });
         LogicalPosition::new(x, y)
     }
 }
@@ -308,50 +307,9 @@ fn lists_accelerometer(proc_devices: &str) -> bool {
         })
 }
 
-/// Slint rotates pixels on the way out but expects pointer events in the
-/// un-rotated logical frame, and it exposes no inverse of its rotation, so
-/// the mapping from panel pixel back to the app's frame has to live here.
-fn undo_rotation(x: f32, y: f32, panel_width: f32, panel_height: f32, rotation: u32) -> (f32, f32) {
-    match rotation {
-        90 => (y, panel_width - x),
-        180 => (panel_width - x, panel_height - y),
-        270 => (panel_height - y, x),
-        _ => (x, y),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{lists_accelerometer, undo_rotation};
-
-    #[test]
-    fn undo_rotation_inverts_slints_rendering_rotation() {
-        // Inputs are where Slint's clockwise RenderingRotation puts app pixel
-        // (100, 300) on a portrait 1072x1448 panel.
-        let (panel_width, panel_height) = (1072.0, 1448.0);
-        assert_eq!(
-            undo_rotation(100.0, 300.0, panel_width, panel_height, 0),
-            (100.0, 300.0)
-        );
-        assert_eq!(
-            undo_rotation(panel_width - 300.0, 100.0, panel_width, panel_height, 90),
-            (100.0, 300.0)
-        );
-        assert_eq!(
-            undo_rotation(
-                panel_width - 100.0,
-                panel_height - 300.0,
-                panel_width,
-                panel_height,
-                180
-            ),
-            (100.0, 300.0)
-        );
-        assert_eq!(
-            undo_rotation(300.0, panel_height - 100.0, panel_width, panel_height, 270),
-            (100.0, 300.0)
-        );
-    }
+    use super::lists_accelerometer;
 
     #[test]
     fn accelerometer_is_a_pressure_only_device() {

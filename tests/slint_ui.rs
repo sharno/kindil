@@ -5,10 +5,12 @@ use kindil::config::Config;
 use kindil::drain::MilliampHours;
 use kindil::host::{Host, Simulated};
 use kindil::maintenance::Session;
+use kindil::orientation::{Orientation, PANEL};
 use kindil::preview::{self, drag, pixels, tap};
 use kindil::system::{Drive, Event, Touches};
 use kindil::ui::{
-    App, BootChoice, DashboardKind, Execution, Kindil, Options, Page, Panel, Switch, System,
+    App, BootChoice, DashboardKind, Execution, Kindil, Options, Page, Panel, ScreenOrientation,
+    Switch, System,
 };
 use kindil::wifi::Credentials;
 use slint::platform::software_renderer::MinimalSoftwareWindow;
@@ -97,6 +99,7 @@ impl Fixture {
                 full_refresh: Arc::default(),
                 motion: motion.clone(),
             },
+            rotate: preview::rotator(),
             presented: None,
             execution: Execution::Inline,
             touches: Touches::default(),
@@ -179,6 +182,11 @@ fn frame_differs(
 /// The status row's height, `dashboards::STATUS_BAR`: Miqat's page starts here.
 const TOP: usize = kindil::dashboards::STATUS_BAR as usize;
 
+/// Miqat's page under the status row, upright.
+fn upright() -> miqat::layout::Page {
+    kindil::dashboards::page(Orientation::Portrait)
+}
+
 /// Whether these rows and columns are all paper.
 fn blank(
     frame: &[slint::Rgb8Pixel],
@@ -194,7 +202,7 @@ fn miqat_is_pixel_exact_under_the_status_row_and_a_tap_reveals_the_tabs() {
     let f = Fixture::new(Arc::new(Simulated::default()));
     let miqat = miqat::config::Config::load(Path::new("examples/miqat.toml")).unwrap();
     let noon = chrono::DateTime::from_timestamp(1_794_398_400, 0).unwrap();
-    let gray = kindil::dashboards::preview(&miqat, noon).unwrap();
+    let gray = kindil::dashboards::preview(&miqat, (noon, upright())).unwrap();
     assert_eq!(gray.height as usize, 1024 - TOP);
     let expected = gray.pixels.clone();
     f.app.set_miqat(gray);
@@ -304,7 +312,7 @@ fn a_minute_tick_redraws_only_the_header_rows() {
     let noon = chrono::DateTime::from_timestamp(1_794_398_400, 0).unwrap();
     let minute = noon + chrono::TimeDelta::minutes(1);
     f.app
-        .set_miqat(kindil::dashboards::preview(&miqat, noon).unwrap());
+        .set_miqat(kindil::dashboards::preview(&miqat, (noon, upright())).unwrap());
     f.k().set_dashboard(DashboardKind::Miqat);
     // As the Kindle backend renders: into the buffer the last frame left,
     // reporting the region that changed.
@@ -327,18 +335,20 @@ fn a_minute_tick_redraws_only_the_header_rows() {
     f.k().set_clock("09:42".into());
     f.app.refresh_now();
     f.app
-        .set_miqat_header(kindil::dashboards::preview_header(&miqat, minute).unwrap());
+        .set_miqat_header(kindil::dashboards::preview_header(&miqat, (minute, upright())).unwrap());
     assert_eq!(
         render(&mut buffer),
         Some((
             slint::PhysicalPosition::new(0, TOP as i32),
-            slint::PhysicalSize::new(758, kindil::dashboards::HEADER_HEIGHT)
+            slint::PhysicalSize::new(758, upright().header_height())
         )),
         "only the header's rows go to the panel, under the status row"
     );
     assert_eq!(buffer[..TOP * 758], status_row[..]);
     // The header patched over the last page is the next minute's page.
-    let expected = kindil::dashboards::preview(&miqat, minute).unwrap().pixels;
+    let expected = kindil::dashboards::preview(&miqat, (minute, upright()))
+        .unwrap()
+        .pixels;
     assert!(
         !frame_differs(&buffer, &expected, TOP..1024),
         "the patched frame is the next minute's page, pixel for pixel"
@@ -363,8 +373,8 @@ fn window_render_cost() {
     let f = Fixture::new(Arc::new(Simulated::default()));
     let miqat = miqat::config::Config::load(Path::new("examples/miqat.toml")).unwrap();
     let noon = chrono::DateTime::from_timestamp(1_794_398_400, 0).unwrap();
-    let page = kindil::dashboards::preview(&miqat, noon).unwrap();
-    let header = kindil::dashboards::preview_header(&miqat, noon).unwrap();
+    let page = kindil::dashboards::preview(&miqat, (noon, upright())).unwrap();
+    let header = kindil::dashboards::preview_header(&miqat, (noon, upright())).unwrap();
     f.app.set_miqat(page.clone());
     f.k().set_dashboard(DashboardKind::Miqat);
     let mut buffer = vec![slint::Rgb8Pixel::default(); 758 * 1024];
@@ -1570,4 +1580,215 @@ fn a_dozing_app_keeps_napping_and_turning_its_clock_after_the_clock_steps_back()
     }
     shown.dedup();
     assert!(shown.len() >= 88, "the clock turned each minute: {shown:?}");
+}
+
+/// A finger on the glass at panel point (x, y), mapped into the window as
+/// the Kindle backend maps a touch (panel_rotation, the panel's turn now).
+fn touch_glass(f: &Fixture, x: f32, y: f32) {
+    let p = kindil::preview::rotation().to_window(PANEL, panel_rotation::Point { x, y });
+    f.tap(p.x, p.y);
+}
+
+#[test]
+fn turning_the_kindle_applies_at_once_and_is_kept() {
+    use panel_rotation::Rotation;
+    let host = Arc::new(Simulated::default());
+    let f = Fixture::new(host.clone());
+    f.tap(SETTINGS_TAB, TAB_Y);
+    f.k().invoke_go(Page::Display);
+    f.k()
+        .invoke_choose_orientation(ScreenOrientation::LandscapeLeft);
+    // At once, no restart: the window is on its side, the panel draws it
+    // turned, and the page stays.
+    assert_eq!(
+        f.app.window.window().size(),
+        slint::PhysicalSize::new(1024, 758)
+    );
+    assert!(f.k().get_landscape());
+    assert_eq!(kindil::preview::rotation(), Rotation::Clockwise);
+    assert_eq!(f.k().get_page(), Page::Display);
+    let saved = std::fs::read_to_string(f.dir.path().join("prefs.toml")).unwrap();
+    assert!(
+        saved.contains("orientation = \"landscape-left\""),
+        "{saved}"
+    );
+    // Turned left in the hand, Display's "Upright" (window 134, 237) is on
+    // the glass at (758 − 237, 134): a touch there picks it.
+    touch_glass(&f, 521.0, 134.0);
+    assert_eq!(f.k().get_orientation(), ScreenOrientation::Portrait);
+    assert_eq!(
+        f.app.window.window().size(),
+        slint::PhysicalSize::new(758, 1024)
+    );
+    assert_eq!(kindil::preview::rotation(), Rotation::None);
+    // Turned right, the Settings tab (window 896, 712) is on the glass at
+    // (712, 1024 − 896).
+    f.k()
+        .invoke_choose_orientation(ScreenOrientation::LandscapeRight);
+    f.tap(LIBRARY_TAB * 1024.0 / 758.0, 712.0);
+    assert_eq!(f.k().get_page(), Page::Library);
+    touch_glass(&f, 712.0, 128.0);
+    assert_eq!(f.k().get_page(), Page::Settings);
+    // Upside down, the Library tab (window 284, 978) is at (758 − 284,
+    // 1024 − 978).
+    f.k()
+        .invoke_choose_orientation(ScreenOrientation::PortraitFlipped);
+    assert_eq!(kindil::preview::rotation(), Rotation::HalfTurn);
+    touch_glass(&f, 474.0, 46.0);
+    assert_eq!(f.k().get_page(), Page::Library);
+    f.k()
+        .invoke_choose_orientation(ScreenOrientation::LandscapeRight);
+    // Started again with what was saved: on its side from the first frame.
+    let saved = std::fs::read_to_string(f.dir.path().join("prefs.toml")).unwrap();
+    assert!(saved.contains("orientation = \"landscape-right\""));
+    std::thread::spawn(move || {
+        let again = Fixture::with_prefs(host, &saved);
+        assert_eq!(
+            again.k().get_orientation(),
+            ScreenOrientation::LandscapeRight
+        );
+        assert_eq!(
+            again.app.window.window().size(),
+            slint::PhysicalSize::new(1024, 758)
+        );
+        assert_eq!(kindil::preview::rotation(), Rotation::CounterClockwise);
+    })
+    .join()
+    .unwrap();
+}
+
+/// Slint's renderer puts every window pixel on the panel pixel
+/// panel_rotation says, in every orientation: the display and the touch
+/// map are one definition.
+#[test]
+fn the_panel_shows_the_window_turned_as_the_touch_map_says() {
+    use slint::platform::software_renderer::RenderingRotation;
+    let f = Fixture::new(Arc::new(Simulated::default()));
+    f.tap(SETTINGS_TAB, TAB_Y);
+    for orientation in Orientation::ALL {
+        f.k().invoke_choose_orientation(orientation.into());
+        let panel = pixels(&f.window);
+        let size = f.app.window.window().size();
+        let mut window = vec![slint::Rgb8Pixel::default(); (size.width * size.height) as usize];
+        f.app.window.window().request_redraw();
+        f.window.draw_if_needed(|renderer| {
+            renderer.set_rendering_rotation(RenderingRotation::NoRotation);
+            renderer.render(&mut window, size.width as usize);
+        });
+        let rotation = orientation.rotation();
+        // Each window pixel is on the panel pixel its centre lands on, or
+        // (anti-aliased edges, half-pixel geometry rounded the other way
+        // when mirrored) next to one that matches. A wrong turn would put
+        // whole glyphs elsewhere.
+        let at = |x: i64, y: i64| {
+            { (0..758).contains(&x) && (0..1024).contains(&y) }
+                .then(|| panel[y as usize * 758 + x as usize].r)
+        };
+        let close = |a: u8, b: u8| a.abs_diff(b) <= 64;
+        let misplaced: Vec<_> = (0..size.width * size.height)
+            .filter(|&i| {
+                let centre = panel_rotation::Point {
+                    x: (i % size.width) as f32 + 0.5,
+                    y: (i / size.width) as f32 + 0.5,
+                };
+                let p = rotation.to_panel(PANEL, centre);
+                let (px, py) = (p.x as i64, p.y as i64);
+                let drawn = window[i as usize].r;
+                !(-1..=1)
+                    .flat_map(|dy| (-1..=1).map(move |dx| (px + dx, py + dy)))
+                    .any(|(x, y)| at(x, y).is_some_and(|shown| close(shown, drawn)))
+            })
+            .map(|i| (i % size.width, i / size.width))
+            .collect();
+        assert!(
+            misplaced.is_empty(),
+            "{orientation:?}: {} window pixels not where the map puts them: {:?}",
+            misplaced.len(),
+            &misplaced[..misplaced.len().min(20)]
+        );
+        let exact = (0..size.width * size.height)
+            .filter(|&i| {
+                let centre = panel_rotation::Point {
+                    x: (i % size.width) as f32 + 0.5,
+                    y: (i / size.width) as f32 + 0.5,
+                };
+                let p = rotation.to_panel(PANEL, centre);
+                at(p.x as i64, p.y as i64) == Some(window[i as usize].r)
+            })
+            .count();
+        assert!(
+            exact as f64 > 0.999 * f64::from(size.width * size.height),
+            "{orientation:?}: {exact} exact"
+        );
+        assert!(
+            window.iter().any(|p| p.r < 0x40),
+            "{orientation:?}: something is drawn"
+        );
+    }
+}
+
+/// Dozing, a minute's tick redraws only the header; turned, that strip of
+/// the window is a column (or the foot) of the panel, and only it goes to
+/// the panel, holding the next minute's header.
+#[test]
+fn a_tick_after_a_turn_redraws_only_the_turned_header() {
+    use slint::platform::software_renderer::RepaintBufferType;
+    let f = Fixture::new(Arc::new(Simulated::default()));
+    let miqat = miqat::config::Config::load(Path::new("examples/miqat.toml")).unwrap();
+    let noon = chrono::DateTime::from_timestamp(1_794_398_400, 0).unwrap();
+    let minute = noon + chrono::TimeDelta::minutes(1);
+    f.k().set_dashboard(DashboardKind::Miqat);
+    f.k().invoke_go(Page::Dashboard);
+    let render = |buffer: &mut [slint::Rgb8Pixel], fresh: bool| {
+        let mut dirty = None;
+        slint::platform::update_timers_and_animations();
+        f.window.draw_if_needed(|renderer| {
+            // As the Kindle backend draws: turned, into the buffer the last
+            // frame left; anew after a turn.
+            renderer.set_rendering_rotation(kindil::preview::rotation().rendering());
+            if fresh {
+                renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+            }
+            renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+            let region = renderer.render(buffer, 758);
+            let (origin, size) = (region.bounding_box_origin(), region.bounding_box_size());
+            dirty = Some(panel_rotation::Rect {
+                x: origin.x as u32,
+                y: origin.y as u32,
+                width: size.width,
+                height: size.height,
+            });
+        });
+        dirty
+    };
+    for orientation in Orientation::ALL {
+        f.k().invoke_choose_orientation(orientation.into());
+        let page = kindil::dashboards::page(orientation);
+        f.app
+            .set_miqat(kindil::dashboards::preview(&miqat, (noon, page)).unwrap());
+        let mut buffer = vec![slint::Rgb8Pixel::default(); 758 * 1024];
+        f.app.window.window().request_redraw();
+        render(&mut buffer, true);
+        f.app
+            .set_miqat_header(kindil::dashboards::preview_header(&miqat, (minute, page)).unwrap());
+        let header = panel_rotation::Rect {
+            x: 0,
+            y: TOP as u32,
+            width: page.width(),
+            height: page.header_height(),
+        };
+        assert_eq!(
+            render(&mut buffer, false),
+            Some(orientation.rotation().rect_to_panel(PANEL, header)),
+            "{orientation:?}: only the header's strip goes to the panel"
+        );
+        // Upright again, the panel holds the next minute's page.
+        let (width, shown) = kindil::preview::upright(&buffer, orientation.rotation());
+        let expected = kindil::dashboards::preview(&miqat, (minute, page)).unwrap();
+        assert_eq!(width, expected.width);
+        let differs = (TOP * width as usize..shown.len())
+            .filter(|&i| shown[i].r != expected.pixels[i - TOP * width as usize])
+            .count();
+        assert_eq!(differs, 0, "{orientation:?}");
+    }
 }

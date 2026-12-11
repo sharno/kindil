@@ -10,6 +10,7 @@ use crate::ghosting::{Ghosting, Refresh, Update};
 use crate::host::{BootStart, Brightness, DeviceInfo, Host, OwnSsh, Power, Ssh, SshKey, Wifi};
 use crate::location::{self, Place};
 use crate::maintenance::{Hold, Maintenance, HOLD_CHECK};
+use crate::orientation::Orientation;
 use crate::prayer::{self, Setting};
 use crate::prefs::Store;
 use crate::reader::{self, Book, Layout, Reader};
@@ -44,6 +45,11 @@ pub enum Panel {
     Lcd,
 }
 
+/// Turns what the window draws on the panel: the Kindle backend's
+/// rotator, a preview's ([`crate::preview::rotator`]), or nothing for a
+/// desktop window, which only takes the turned size.
+pub type Rotate = Rc<dyn Fn(panel_rotation::Rotation)>;
+
 /// Where slow device calls run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Execution {
@@ -70,6 +76,8 @@ pub struct Options {
     pub config: Config,
     pub host: Arc<dyn Host>,
     pub panel: Panel,
+    /// Turns the window on the panel when the orientation changes.
+    pub rotate: Rotate,
     /// With it, a doze wake naps as soon as its redraw is on the panel.
     pub presented: Option<Presented>,
     pub execution: Execution,
@@ -332,6 +340,8 @@ enum Tick {
     Fetch(Option<u64>),
     /// Read Miqat's file again, as a fresh start would, then render.
     Reload,
+    /// The panel turned: render this page in full from now on.
+    Turn(miqat::layout::Page),
     /// The worker's fetch has ended, on its own thread: render with what
     /// it fetched.
     Fetched,
@@ -388,6 +398,7 @@ struct Ctx {
     config: Rc<Config>,
     state: Rc<RefCell<State>>,
     display: Display,
+    rotate: Rotate,
     execution: Execution,
     events: Events,
     touches: Touches,
@@ -441,6 +452,28 @@ impl From<Dashboard> for DashboardKind {
         match dashboard {
             Dashboard::Miqat => DashboardKind::Miqat,
             Dashboard::Clock => DashboardKind::Clock,
+        }
+    }
+}
+
+impl From<Orientation> for ScreenOrientation {
+    fn from(orientation: Orientation) -> Self {
+        match orientation {
+            Orientation::Portrait => ScreenOrientation::Portrait,
+            Orientation::LandscapeLeft => ScreenOrientation::LandscapeLeft,
+            Orientation::LandscapeRight => ScreenOrientation::LandscapeRight,
+            Orientation::PortraitFlipped => ScreenOrientation::PortraitFlipped,
+        }
+    }
+}
+
+impl From<ScreenOrientation> for Orientation {
+    fn from(orientation: ScreenOrientation) -> Self {
+        match orientation {
+            ScreenOrientation::Portrait => Orientation::Portrait,
+            ScreenOrientation::LandscapeLeft => Orientation::LandscapeLeft,
+            ScreenOrientation::LandscapeRight => Orientation::LandscapeRight,
+            ScreenOrientation::PortraitFlipped => Orientation::PortraitFlipped,
         }
     }
 }
@@ -585,6 +618,7 @@ impl App {
                 panel_error_logged: Arc::default(),
                 ledger: ledger.clone(),
             },
+            rotate: options.rotate,
             config: Rc::new(options.config),
             execution: options.execution,
             now: options.now,
@@ -621,6 +655,8 @@ impl App {
         }
         install_keyboard(&window);
         wire(&window, &ctx);
+        // Turned before the first frame: the window starts as it was left.
+        ctx.orient(&window, ctx.orientation());
         ctx.restore_light();
         ctx.reload_library();
         ctx.show_sync();
@@ -664,9 +700,10 @@ impl App {
         *lock(&self.ctx.exit)
     }
 
-    /// A whole dashboard page.
+    /// A whole dashboard page, laid out for the orientation held now.
     pub fn set_miqat(&self, gray: miqat::image::Gray) {
-        let split = crate::dashboards::Split::of(gray);
+        let page = crate::dashboards::page(self.ctx.orientation());
+        let split = crate::dashboards::Split::of(page, gray);
         let k = self.window.global::<Kindil>();
         k.set_miqat_header(slint::Image::from_rgb8(pixels(split.header)));
         k.set_miqat_body(slint::Image::from_rgb8(pixels(split.body)));
@@ -796,6 +833,7 @@ fn wire(window: &AppWindow, ctx: &Ctx) {
     }
     on!(on_navigated => navigated(page));
     on!(on_choose_dashboard => choose_dashboard(kind));
+    on!(on_choose_orientation => choose_orientation(orientation));
     on!(on_open_book => open_book(index));
     on!(on_rename_book => rename_book(index, name));
     on!(on_trash_book => trash_book(index));
@@ -959,6 +997,41 @@ impl Ctx {
         }
     }
 
+    fn orientation(&self) -> Orientation {
+        self.state.borrow().store.prefs.orientation
+    }
+
+    /// Turns the window to `orientation`: the panel draws it turned, and the
+    /// layout takes the turned size at once.
+    fn orient(&self, ui: &AppWindow, orientation: Orientation) {
+        (self.rotate)(orientation.rotation());
+        let size = orientation.window();
+        ui.window()
+            .set_size(slint::PhysicalSize::new(size.width, size.height));
+        ui.global::<Kindil>().set_orientation(orientation.into());
+    }
+
+    /// Settings → Display: held another way. Applies now, no restart: the
+    /// window turns, the book on the reader re-paginates for the new page
+    /// and the dashboard renders its page in full for it.
+    fn choose_orientation(&self, choice: ScreenOrientation) {
+        let Some(ui) = self.ui() else { return };
+        let orientation = Orientation::from(choice);
+        if orientation == self.orientation() {
+            return;
+        }
+        self.save(|prefs| prefs.orientation = orientation);
+        self.orient(&ui, orientation);
+        let font = self.state.borrow().store.prefs.font;
+        if let Reading::Open { reader, .. } = &mut self.state.borrow_mut().reading {
+            reader.relayout(Layout::for_font(font, orientation));
+        }
+        self.show_page(&ui);
+        if let Worker::Started(ticks) = &self.state.borrow().miqat {
+            let _ = ticks.send(Tick::Turn(crate::dashboards::page(orientation)));
+        }
+    }
+
     fn save(&self, change: impl FnOnce(&mut crate::prefs::Prefs)) {
         let result = {
             let mut state = self.state.borrow_mut();
@@ -1002,7 +1075,7 @@ impl Ctx {
         };
         let opened = {
             let state = self.state.borrow();
-            let layout = Layout::for_font(state.store.prefs.font);
+            let layout = Layout::for_font(state.store.prefs.font, state.store.prefs.orientation);
             let saved = state.store.prefs.positions.get(&book.file_name()).copied();
             Reader::open(&book.path, layout).map(|mut reader| {
                 if let Some(progress) = saved {
@@ -1071,9 +1144,10 @@ impl Ctx {
     fn resize_font(&self, change: fn(crate::prefs::FontSize) -> crate::prefs::FontSize) {
         let Some(ui) = self.ui() else { return };
         let font = change(self.state.borrow().store.prefs.font);
+        let orientation = self.orientation();
         self.save(|prefs| prefs.font = font);
         if let Reading::Open { reader, .. } = &mut self.state.borrow_mut().reading {
-            reader.relayout(Layout::for_font(font));
+            reader.relayout(Layout::for_font(font, orientation));
         }
         ui.global::<Kindil>().set_font_size(i32::from(font.px()));
         self.show_page(&ui);
@@ -2478,7 +2552,8 @@ impl Ctx {
         let path = self.config.miqat_config.clone();
         let weak = self.weak.clone();
         let display = self.display.clone();
-        std::thread::spawn(move || miqat_worker(&path, &weak, &display, (sender, &ticks)));
+        let page = crate::dashboards::page(self.orientation());
+        std::thread::spawn(move || miqat_worker(&path, page, &weak, &display, (sender, &ticks)));
     }
 }
 
@@ -2537,7 +2612,7 @@ fn render_miqat(
     config: &miqat::config::Config,
     renderer: &miqat::render::Renderer,
     sources: &miqat::sources::Sources,
-    now: DateTime<Utc>,
+    (now, page): (DateTime<Utc>, miqat::layout::Page),
     asked: Draw,
     shown: Option<Board>,
     bodies: &mut crate::dashboards::Bodies,
@@ -2546,18 +2621,19 @@ fn render_miqat(
     let board = Board::at(config, now);
     let draw = crate::dashboards::draw(asked, shown, board);
     let frame = match draw {
-        Draw::Full => crate::dashboards::render_full(renderer, config, now, sources, bodies).map(
-            |(header, body)| {
-                let body = match body {
-                    Body::Drawn(body) => BodyFrame::Drawn(pixels(body)),
-                    Body::Same => BodyFrame::Same,
-                };
-                (pixels(header), Some(body))
-            },
-        ),
-        Draw::Header => {
-            crate::dashboards::render_header(renderer, config, now).map(|h| (pixels(h), None))
+        Draw::Full => {
+            crate::dashboards::render_full(renderer, config, (now, page), sources, bodies).map(
+                |(header, body)| {
+                    let body = match body {
+                        Body::Drawn(body) => BodyFrame::Drawn(pixels(body)),
+                        Body::Same => BodyFrame::Same,
+                    };
+                    (pixels(header), Some(body))
+                },
+            )
         }
+        Draw::Header => crate::dashboards::render_header(renderer, config, (now, page))
+            .map(|h| (pixels(h), None)),
     }
     .map_err(|e| e.to_string());
     let shown = match (&frame, draw) {
@@ -2580,6 +2656,7 @@ fn full(occasion: Occasion) -> Update {
 
 fn miqat_worker(
     path: &std::path::Path,
+    page: miqat::layout::Page,
     weak: &slint::Weak<AppWindow>,
     display: &Display,
     (sender, ticks): (mpsc::Sender<Tick>, &mpsc::Receiver<Tick>),
@@ -2592,7 +2669,7 @@ fn miqat_worker(
     let mut bodies = crate::dashboards::Bodies::default();
     let show = |config: &miqat::config::Config,
                 renderer: &miqat::render::Renderer,
-                sources: &miqat::sources::Sources,
+                (sources, page): (&miqat::sources::Sources, miqat::layout::Page),
                 wake: Option<u64>,
                 asked: Draw,
                 occasion: Occasion| {
@@ -2601,7 +2678,7 @@ fn miqat_worker(
             config,
             renderer,
             sources,
-            Utc::now(),
+            (Utc::now(), page),
             asked,
             shown,
             &mut bodies,
@@ -2654,7 +2731,7 @@ fn miqat_worker(
     };
     let dozing = || display.is_dozing();
     run_dashboard(
-        config,
+        (config, page),
         path,
         (sender, ticks),
         &dozing,
@@ -2791,7 +2868,7 @@ impl Fetching {
 /// `show` (which fails once the window is gone), fetching with `fetch` on
 /// a thread that reports back as [`Tick::Fetched`] through `sender`.
 fn run_dashboard(
-    mut config: miqat::config::Config,
+    (mut config, mut page): (miqat::config::Config, miqat::layout::Page),
     path: &std::path::Path,
     (sender, ticks): (mpsc::Sender<Tick>, &mpsc::Receiver<Tick>),
     dozing: &dyn Fn() -> bool,
@@ -2799,7 +2876,7 @@ fn run_dashboard(
     mut show: impl FnMut(
         &miqat::config::Config,
         &miqat::render::Renderer,
-        &miqat::sources::Sources,
+        (&miqat::sources::Sources, miqat::layout::Page),
         Option<u64>,
         Draw,
         Occasion,
@@ -2820,11 +2897,20 @@ fn run_dashboard(
         // fetch's end; not the awake dashboard's own minute clock.
         let occasion = match tick {
             Tick::Fetch(Some(_)) | Tick::Fetched => Occasion::Fetch,
-            Tick::Fetch(None) | Tick::Draw(_) | Tick::Minute(_) | Tick::Reload => Occasion::Clock,
+            Tick::Fetch(None) | Tick::Draw(_) | Tick::Minute(_) | Tick::Reload | Tick::Turn(_) => {
+                Occasion::Clock
+            }
         };
         let (next, plan) = match tick {
             Tick::Draw(wake) => (fetching, Plan::draw(wake, Draw::Full)),
             Tick::Minute(wake) => (fetching, Plan::draw(wake, Draw::Header)),
+            // Nothing on screen is this page's yet: in full (and a header
+            // asked for before the turn would be drawn in full too, as the
+            // body's key holds the page).
+            Tick::Turn(turned) => {
+                page = turned;
+                (fetching, Plan::draw(None, Draw::Full))
+            }
             Tick::Fetch(wake) => fetching.asked(wake, sources.due(now)),
             Tick::Fetched => {
                 match lock(&fetched).take() {
@@ -2861,7 +2947,7 @@ fn run_dashboard(
             });
         }
         if let Some((wake, asked)) = plan.draw {
-            if show(&config, &renderer, &sources, wake, asked, occasion).is_err() {
+            if show(&config, &renderer, (&sources, page), wake, asked, occasion).is_err() {
                 return;
             }
         }
@@ -3094,7 +3180,7 @@ mod tests {
     /// way to send ticks and to let each fetch return.
     struct DashboardWorker {
         ticks: mpsc::Sender<Tick>,
-        drawn: mpsc::Receiver<(Option<u64>, Draw, Occasion)>,
+        drawn: mpsc::Receiver<(Option<u64>, Draw, Occasion, miqat::layout::Page)>,
         release: mpsc::Sender<()>,
         fetches: Arc<AtomicU64>,
     }
@@ -3118,13 +3204,13 @@ mod tests {
                     let _ = lock(&released).recv();
                 };
                 run_dashboard(
-                    config,
+                    (config, crate::dashboards::page(Orientation::Portrait)),
                     std::path::Path::new("miqat.toml"),
                     (sender, &receiver),
                     &|| true,
                     Arc::new(fetch),
-                    |_, _, _, wake, asked, occasion| {
-                        drew.send((wake, asked, occasion)).map_err(drop)
+                    |_, _, (_, page), wake, asked, occasion| {
+                        drew.send((wake, asked, occasion, page)).map_err(drop)
                     },
                 );
             });
@@ -3141,8 +3227,48 @@ mod tests {
         }
 
         fn next_drawn(&self) -> Option<(Option<u64>, Draw, Occasion)> {
+            self.next_page()
+                .map(|(wake, draw, occasion, _)| (wake, draw, occasion))
+        }
+
+        fn next_page(&self) -> Option<(Option<u64>, Draw, Occasion, miqat::layout::Page)> {
             self.drawn.recv_timeout(Duration::from_secs(5)).ok()
         }
+    }
+
+    /// The panel turned: the worker draws the turned page in full at once,
+    /// and every frame after it, ticks too, on that page.
+    #[test]
+    fn a_turn_draws_the_turned_page_in_full_and_ticks_follow_it() {
+        use crate::dashboards::page;
+        let worker = DashboardWorker::start();
+        let upright = page(Orientation::Portrait);
+        let side = page(Orientation::LandscapeRight);
+        assert_eq!(
+            worker.next_page(),
+            Some((None, Draw::Full, Occasion::Clock, upright))
+        );
+        worker.ticks.send(Tick::Turn(side)).unwrap();
+        assert_eq!(
+            worker.next_page(),
+            Some((None, Draw::Full, Occasion::Clock, side))
+        );
+        worker.ticks.send(Tick::Minute(Some(1))).unwrap();
+        assert_eq!(
+            worker.next_page(),
+            Some((Some(1), Draw::Header, Occasion::Clock, side))
+        );
+        worker.ticks.send(Tick::Turn(upright)).unwrap();
+        worker.ticks.send(Tick::Minute(Some(2))).unwrap();
+        assert_eq!(
+            worker.next_page(),
+            Some((None, Draw::Full, Occasion::Clock, upright))
+        );
+        assert_eq!(
+            worker.next_page(),
+            Some((Some(2), Draw::Header, Occasion::Clock, upright))
+        );
+        worker.release.send(()).unwrap();
     }
 
     /// An online doze wake whose fetch outlives it (the radio parked under

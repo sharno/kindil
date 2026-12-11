@@ -47,6 +47,19 @@ Kindle's system: exit kindil, or remove it, and the Kindle is stock again.
 </tr>
 </table>
 
+On its side, for a wall or a shelf:
+
+<table>
+<tr>
+<td align="center"><img src="docs/screenshots/dashboard-miqat-landscape.png" alt="The prayer dashboard in landscape" width="360"><br><sub>Prayer dashboard, landscape</sub></td>
+<td align="center"><img src="docs/screenshots/dashboard-miqat-rain-landscape.png" alt="The landscape dashboard with the rain radar" width="360"><br><sub>With the rain radar</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/screenshots/settings-display-landscape.png" alt="Display settings in landscape, with the orientation choice" width="360"><br><sub>Hold it any way up</sub></td>
+<td align="center"><img src="docs/screenshots/reader-landscape.png" alt="The reader in landscape" width="360"><br><sub>Reader, landscape</sub></td>
+</tr>
+</table>
+
 ## Features
 
 **Prayer dashboard**
@@ -61,6 +74,8 @@ Kindle's system: exit kindil, or remove it, and the Kindle is stock again.
 - Weather now, the next six hours and tomorrow, from Open-Meteo, and a rain
   radar map that appears when rain is expected.
 - Or a plain big clock as the home screen.
+- Upright, on its side (turned left or right) or upside down: the dashboard
+  has a landscape layout of its own, and every screen follows.
 
 **Always on, for days**
 - After two minutes untouched the light goes off and the Kindle sleeps

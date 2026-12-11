@@ -673,6 +673,7 @@ impl Emulator {
         self.wait_dashboard()?;
         self.screenshot(&out.join("dashboard.png"))?;
         self.check_log()?;
+        self.turned(&out)?;
         // kindil's own Wi-Fi joined, and its SSH server answers over it.
         let answer = self.kindil_sshd().run_once("echo kindil-sshd")?;
         ensure!(
@@ -704,6 +705,53 @@ impl Emulator {
         self.check_log()?;
         println!("emulator test passed; screenshots in {}", out.display());
         Ok(())
+    }
+
+    /// Settings → Display → Turned left, by taps on the emulated cyttsp,
+    /// then the dashboard on its side (`turned.png`: the framebuffer, so
+    /// sideways), and back upright by taps where the turned panel shows
+    /// each target (the backend's touch map at work). The choice is saved
+    /// each way.
+    fn turned(&self, out: &Path) -> anyhow::Result<()> {
+        let device = self.device();
+        let saved = || -> anyhow::Result<String> {
+            Ok(device
+                .run_once("grep '^orientation' /mnt/us/kindil/prefs.toml || echo none")?
+                .trim()
+                .to_owned())
+        };
+        let taps = |points: &[(u32, u32)]| {
+            points.iter().try_for_each(|&(x, y)| {
+                self.tap(x, y)?;
+                std::thread::sleep(Duration::from_secs(4));
+                anyhow::Ok(())
+            })
+        };
+        // Upright: a tap on the dashboard shows the tab bar, then the
+        // Settings tab, its Display row, "Turned left".
+        taps(&[(380, 500), (663, 978), (380, 195), (260, 595)])?;
+        let turned = saved()?;
+        ensure!(
+            turned == "orientation = \"landscape-left\"",
+            "turned left, prefs.toml says {turned}"
+        );
+        // Turned left, the window's (x, y) is on the glass at (758 − y, x):
+        // the Home tab (128, 712).
+        taps(&[(46, 128)])?;
+        self.wait_panel(Duration::from_secs(120))?;
+        self.screenshot(&out.join("turned.png"))?;
+        // The dashboard (512, 400) for the tab bar, the Settings tab
+        // (896, 712), the index's Display row (250, 195), "Upright"
+        // (134, 237), then Home upright.
+        taps(&[(358, 512), (46, 896), (563, 250), (521, 134), (95, 978)])?;
+        let upright = saved()?;
+        ensure!(
+            upright == "orientation = \"portrait\"",
+            "turned back upright by taps on the turned panel, prefs.toml says {upright}"
+        );
+        println!("turned left and back upright by touch");
+        self.wait_panel(Duration::from_secs(120))?;
+        self.check_log()
     }
 
     /// kindil runs, its Wi-Fi is up, and the panel has settled.

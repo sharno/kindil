@@ -1,14 +1,21 @@
 //! Bounded UTF-8 text and EPUB reader: text reflow, not a full EPUB engine.
+use crate::orientation::Orientation;
 use crate::prefs::{FontSize, Progress};
 use std::path::{Path, PathBuf};
 
 pub const MAX_BOOK_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Text area of the reader screen, in px: the panel minus side margins, and
-/// minus the top bar, reader header, page bar, tab bar and padding.
-/// The UI owns the real layout; this is the budget pagination plans for.
-pub const PAGE_WIDTH_PX: u32 = 758 - 2 * 44;
-pub const PAGE_HEIGHT_PX: u32 = 1024 - 56 - 68 - 76 - 92 - 32;
+/// Text area of the reader screen, in px, for the window held this way: the
+/// window minus side margins, and minus the top bar, reader header, page
+/// bar, tab bar and padding. The UI owns the real layout; this is the
+/// budget pagination plans for.
+fn page_area(orientation: Orientation) -> (u32, u32) {
+    let window = orientation.window();
+    (
+        window.width - 2 * 44,
+        window.height - 56 - 68 - 76 - 92 - 32,
+    )
+}
 
 /// Characters per line and lines per page for a font size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,11 +28,12 @@ impl Layout {
     /// Conservative: IBM Plex averages ~0.5em per Latin glyph, and IBM Plex
     /// Sans Arabic's tall vertical metrics give a ~1.5em line (budget 1.6em). Slint still wraps any line that overflows,
     /// and the page scrolls if text ever exceeds the estimate.
-    pub fn for_font(font: FontSize) -> Self {
+    pub fn for_font(font: FontSize, orientation: Orientation) -> Self {
         let px = u32::from(font.px());
+        let (width, height) = page_area(orientation);
         Self {
-            columns: (PAGE_WIDTH_PX * 2 / px) as usize,
-            rows: (PAGE_HEIGHT_PX * 10 / (px * 16)) as usize,
+            columns: (width * 2 / px) as usize,
+            rows: (height * 10 / (px * 16)) as usize,
         }
     }
     #[cfg(test)]
@@ -241,11 +249,42 @@ mod tests {
     #[test]
     fn relayout_keeps_the_position() {
         let text = "word ".repeat(5000);
-        let mut r = Reader::from_text("t", &text, Layout::for_font(FontSize::default()));
+        let mut r = Reader::from_text(
+            "t",
+            &text,
+            Layout::for_font(FontSize::default(), Orientation::Portrait),
+        );
         r.seek(Progress::try_from(0.5).unwrap());
-        r.relayout(Layout::for_font(FontSize::default().larger().larger()));
+        r.relayout(Layout::for_font(
+            FontSize::default().larger().larger(),
+            Orientation::Portrait,
+        ));
         let progress = f32::from(r.progress());
         assert!((0.45..=0.55).contains(&progress), "{progress}");
+    }
+    /// Turned on its side, a page holds longer, fewer lines, and the book
+    /// keeps its place.
+    #[test]
+    fn landscape_pages_are_wider_and_shorter() {
+        let font = FontSize::default();
+        let upright = Layout::for_font(font, Orientation::Portrait);
+        let side = Layout::for_font(font, Orientation::LandscapeLeft);
+        assert!(side.columns > upright.columns && side.rows < upright.rows);
+        assert_eq!(side, Layout::for_font(font, Orientation::LandscapeRight));
+        assert_eq!(
+            upright,
+            Layout::for_font(font, Orientation::PortraitFlipped)
+        );
+        let text = "word ".repeat(5000);
+        let mut r = Reader::from_text("t", &text, upright);
+        r.seek(Progress::try_from(0.4).unwrap());
+        r.relayout(side);
+        assert!(r
+            .visible()
+            .iter()
+            .all(|l| l.chars().count() <= side.columns));
+        let progress = f32::from(r.progress());
+        assert!((0.35..=0.45).contains(&progress), "{progress}");
     }
     #[test]
     fn empty_text_has_one_page() {

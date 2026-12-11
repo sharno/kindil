@@ -1,5 +1,8 @@
-//! The dashboard as SVG, laid out for the Kindle Paperwhite 1 (758×1024, portrait).
-//! Pure: everything it shows comes in through [`Frame`].
+//! The dashboard as SVG, laid out for the Kindle Paperwhite 1 (758×1024),
+//! upright or on its side ([`Shape`]; the landscape layout is
+//! [`landscape`]). Pure: everything it shows comes in through [`Frame`].
+
+mod landscape;
 
 use std::fmt::{self, Display, Write as _};
 
@@ -48,13 +51,25 @@ const _: () = assert!(PRAYERS_BOTTOM + 8.0 < HOURLY_TOP);
 /// Data older than this gets an "as of" note.
 const STALE_AFTER: Duration = Duration::minutes(45);
 
+/// Which way up the panel is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Shape {
+    /// [`WIDTH`] × [`HEIGHT`].
+    #[default]
+    Portrait,
+    /// On its side: [`HEIGHT`] × [`WIDTH`].
+    Landscape,
+}
+
 /// The canvas the dashboard draws on: the whole panel, or the panel under a
-/// host's bar across the top (kindil's status bar), [`WIDTH`] wide either
-/// way. A shorter page keeps every element at its size and tightens the
-/// spacing between them instead: [`Page::MAX_INSET`] rows come out of the
-/// header's air, the timetable's rows and the bottom margin.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// host's bar across the top (kindil's status bar), as wide as the panel
+/// is in its [`Shape`]. A shorter portrait page keeps every element at its
+/// size and tightens the spacing between them instead: [`Page::MAX_INSET`]
+/// rows come out of the header's air, the timetable's rows and the bottom
+/// margin. A shorter landscape page gives them up under the rain line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Page {
+    shape: Shape,
     height: u32,
 }
 
@@ -66,19 +81,43 @@ impl Default for Page {
 
 impl Page {
     /// The whole 758×1024 panel, as Miqat draws on its own.
-    pub const FULL: Self = Self { height: HEIGHT };
+    pub const FULL: Self = Self {
+        shape: Shape::Portrait,
+        height: HEIGHT,
+    };
     /// The most a page can give up and still fit everything.
     pub const MAX_INSET: u32 = 56;
 
     /// The page under `inset` rows of someone else's, up to [`Self::MAX_INSET`].
     pub const fn below(inset: u32) -> Self {
+        Self::of(Shape::Portrait, inset)
+    }
+
+    /// A page of `shape` under `inset` rows, up to [`Self::MAX_INSET`].
+    pub const fn of(shape: Shape, inset: u32) -> Self {
         let inset = if inset > Self::MAX_INSET {
             Self::MAX_INSET
         } else {
             inset
         };
+        let panel = match shape {
+            Shape::Portrait => HEIGHT,
+            Shape::Landscape => WIDTH,
+        };
         Self {
-            height: HEIGHT - inset,
+            shape,
+            height: panel - inset,
+        }
+    }
+
+    pub const fn shape(self) -> Shape {
+        self.shape
+    }
+
+    pub const fn width(self) -> u32 {
+        match self.shape {
+            Shape::Portrait => WIDTH,
+            Shape::Landscape => HEIGHT,
         }
     }
 
@@ -86,19 +125,38 @@ impl Page {
         self.height
     }
 
-    /// The rows the header draws in: [`HEADER_HEIGHT`] on a full page, less
-    /// on a shorter one. [`header_svg`] renders exactly these.
+    /// The rows the header draws in: [`HEADER_HEIGHT`] on a full portrait
+    /// page, less on a shorter one, [`landscape::HEADER_HEIGHT`] on its side.
+    /// [`header_svg`] renders exactly these.
     pub const fn header_height(self) -> u32 {
-        HEADER_HEIGHT - self.header_cut()
+        match self.shape {
+            Shape::Portrait => HEADER_HEIGHT - self.header_cut(),
+            Shape::Landscape => landscape::HEADER_HEIGHT,
+        }
+    }
+
+    /// Where the radar raster goes, in this page's columns.
+    pub const fn radar_left(self) -> i64 {
+        match self.shape {
+            Shape::Portrait => RADAR_LEFT,
+            Shape::Landscape => landscape::RADAR_LEFT,
+        }
     }
 
     /// Where the radar raster goes, in this page's rows.
     pub const fn radar_top(self) -> i64 {
-        RADAR_TOP - self.body_cut() as i64
+        match self.shape {
+            Shape::Portrait => RADAR_TOP - self.body_cut() as i64,
+            Shape::Landscape => landscape::RADAR_TOP,
+        }
     }
 
+    /// The rows given up to a host's bar; portrait only spaces by it.
     const fn inset(self) -> u32 {
-        HEIGHT - self.height
+        match self.shape {
+            Shape::Portrait => HEIGHT - self.height,
+            Shape::Landscape => WIDTH - self.height,
+        }
     }
 
     /// Of [`Self::MAX_INSET`]: 6 from above the clock, 12 from between the
@@ -176,8 +234,9 @@ impl Frame<'_> {
 
 pub fn svg(frame: &Frame) -> String {
     document(
+        frame.page.width(),
         frame.page.height(),
-        &[header(frame), prayers(frame), weather(frame)].concat(),
+        &[header_of(frame), body_svg(frame)].concat(),
     )
 }
 
@@ -185,7 +244,11 @@ pub fn svg(frame: &Frame) -> String {
 /// [`svg`]'s page, for redrawing the clock and countdown alone. Uses only
 /// the frame's time, config, prayers and page.
 pub fn header_svg(frame: &Frame) -> String {
-    document(frame.page.header_height(), &header(frame))
+    document(
+        frame.page.width(),
+        frame.page.header_height(),
+        &header_of(frame),
+    )
 }
 
 /// What the page draws under the header, as SVG elements: the prayers and
@@ -193,12 +256,22 @@ pub fn header_svg(frame: &Frame) -> String {
 /// the same text (with the same radar raster under them) draw the same
 /// pixels below [`Page::header_height`], the header's own rows aside.
 pub fn body_svg(frame: &Frame) -> String {
-    [prayers(frame), weather(frame)].concat()
+    match frame.page.shape {
+        Shape::Portrait => [prayers(frame), weather(frame)].concat(),
+        Shape::Landscape => landscape::body(frame),
+    }
 }
 
-fn document(height: u32, body: &str) -> String {
+fn header_of(frame: &Frame) -> String {
+    match frame.page.shape {
+        Shape::Portrait => header(frame),
+        Shape::Landscape => landscape::header(frame),
+    }
+}
+
+fn document(width: u32, height: u32, body: &str) -> String {
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" viewBox="0 0 {WIDTH} {height}" font-family="IBM Plex Sans Arabic">{body}</svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" font-family="IBM Plex Sans Arabic">{body}</svg>"#
     )
 }
 
@@ -459,7 +532,7 @@ fn weather_rain(frame: &Frame, snapshot: &Snapshot<Weather>, tomorrow: f64) -> S
     ]
     .concat();
     body += &shift(tomorrow, &tomorrow_compact(w, frame.now, tz));
-    body += &radar_card(frame);
+    body += &radar_card(frame, (RADAR_LEFT, RADAR_TOP));
     body
 }
 
@@ -594,11 +667,11 @@ fn tomorrow_wide(w: &Weather, now: DateTime<Utc>, tz: Tz) -> String {
     .concat()
 }
 
-/// The radar card: a bordered square in the bottom-right corner, over the raster
-/// the renderer blits at [`RADAR_LEFT`], [`Page::radar_top`] (here at
-/// [`RADAR_TOP`], in the body [`weather`] moves up to there).
-fn radar_card(frame: &Frame) -> String {
-    let (left, top) = (f64::from(RADAR_LEFT as i32), f64::from(RADAR_TOP as i32));
+/// The radar card: a bordered square at (left, top), over the raster the
+/// renderer blits at [`Page::radar_left`], [`Page::radar_top`] (in portrait
+/// at [`RADAR_TOP`], in the body [`weather`] moves up to there).
+fn radar_card(frame: &Frame, (left, top): (i64, i64)) -> String {
+    let (left, top) = (left as f64, top as f64);
     let (width, height) = RADAR_SIZE;
     let (cx, cy) = (left + f64::from(width) / 2.0, top + f64::from(height) / 2.0);
     let mut card = format!(
@@ -893,6 +966,11 @@ fn hline(y: f64, width: f64) -> String {
         r#"<rect x="0" y="{}" width="{WIDTH}" height="{width}"/>"#,
         y - width / 2.0
     )
+}
+
+/// A plain filled rectangle: rules across or down the page.
+fn bar(x: f64, y: f64, width: f64, height: f64) -> String {
+    format!(r#"<rect x="{x}" y="{y}" width="{width}" height="{height}"/>"#)
 }
 
 fn rect(x: f64, y: f64, width: f64, height: f64, radius: f64) -> String {
