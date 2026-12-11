@@ -1,49 +1,156 @@
 name: CI
+# Six jobs at once; the run takes as long as the slowest (docs/DEVELOP.md, "CI").
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  # The Release workflow starts one on a tag whose commit CI skipped.
   workflow_dispatch:
 permissions:
   contents: read
+  # cache-nix-action deletes the store archives a newer one replaced.
+  actions: write
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A release takes the device binary from main's run of its commit: main's
+  # runs finish, other refs' give way to a newer push.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
-  check:
+  lint:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    strategy:
-      matrix:
-        kind: [host, arm]
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: nixbuild/nix-quick-install-action@v36
+      # The dev shell's store (toolchain, everystate, Zig), saved once per flake.
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-shell-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-shell-${{ runner.os }}-${{ runner.arch }}-
+          purge: true
+          purge-prefixes: nix-shell-${{ runner.os }}-${{ runner.arch }}-
+          purge-created: 0
+          purge-primary-key: never
+      # rust-cache keys on the rustc it finds: the flake's, not the runner's.
+      - name: Dev shell
+        run: echo "$(nix develop --command rustc --print sysroot)/bin" >>"$GITHUB_PATH"
+      # Saved only when its key (Cargo.lock, the rustc) is new: bump
+      # prefix-key to replace caches that hold stale builds.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.kind }}
-      - name: Host regression and lint
-        if: matrix.kind == 'host'
+          prefix-key: v1-rust
+      - run: nix flake check --no-build
+      - run: nix develop --command cargo xtask lint
+
+  host:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nixbuild/nix-quick-install-action@v36
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-shell-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-shell-${{ runner.os }}-${{ runner.arch }}-
+          purge: true
+          purge-prefixes: nix-shell-${{ runner.os }}-${{ runner.arch }}-
+          purge-created: 0
+          purge-primary-key: never
+      - name: Dev shell
+        run: echo "$(nix develop --command rustc --print sysroot)/bin" >>"$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+      - name: Tests
+        run: nix develop --command cargo xtask test
+      - name: The tests' traces against the models
+        run: nix develop --command cargo xtask verify traces
+
+  models:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Its own runner: on the host job's four vCPUs, beside nothing else, the
+    # liveness checks (one thread each) still took twice their time alone.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nixbuild/nix-quick-install-action@v36
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-shell-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-shell-${{ runner.os }}-${{ runner.arch }}-
+          purge: true
+          purge-prefixes: nix-shell-${{ runner.os }}-${{ runner.arch }}-
+          purge-created: 0
+          purge-primary-key: never
+      - name: Dev shell
+        run: echo "$(nix develop --command rustc --print sysroot)/bin" >>"$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+      - name: The formal models
+        run: nix develop --command cargo xtask verify models
+
+  arm:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Its CPUs run 32-bit ARM natively: the ARMv7 tests need no emulator.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nixbuild/nix-quick-install-action@v36
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-shell-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-shell-${{ runner.os }}-${{ runner.arch }}-
+          purge: true
+          purge-prefixes: nix-shell-${{ runner.os }}-${{ runner.arch }}-
+          purge-created: 0
+          purge-primary-key: never
+      - name: Dev shell
+        run: echo "$(nix develop --command rustc --print sysroot)/bin" >>"$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+      - name: ARM tests
+        run: nix develop --command cargo xtask test-arm
+
+  package:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # A job each: on a change to the Cargo files both rebuild their
+    # dependencies, and each takes a runner's every core.
+    strategy:
+      matrix:
+        package: [kindil, kindil-device]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nixbuild/nix-quick-install-action@v36
+      # With the dependencies' derivations (crane), keyed on the Cargo files:
+      # a push that leaves them alone builds kindil's own crates alone.
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ matrix.package }}-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock', '**/Cargo.toml') }}
+          restore-prefixes-first-match: nix-${{ matrix.package }}-${{ runner.os }}-
+          purge: true
+          purge-prefixes: nix-${{ matrix.package }}-${{ runner.os }}-
+          purge-created: 0
+          purge-primary-key: never
+      - run: nix build --print-build-logs --no-link .#${{ matrix.package }}
+      - name: The static device binary
+        if: matrix.package == 'kindil-device'
         run: |
-          nix flake check --no-build
-          nix build --no-link .#kindil
-          nix develop --command bash -euo pipefail -c '
-            cargo xtask check
-            cargo xtask verify
-          '
-      - name: ARM runtime tests and static device artifact
-        if: matrix.kind == 'arm'
-        run: |
-          nix develop --command bash -euo pipefail -c '
-            cargo xtask test-arm
-            device=$(nix build --no-link --print-out-paths .#kindil-device)
-            mkdir -p dist
-            cp "$device/bin/kindil" dist/kindil
-            qemu-arm dist/kindil --version
-          '
+          device=$(nix build --no-link --print-out-paths .#kindil-device)
+          mkdir -p dist
+          cp "$device/bin/kindil" dist/kindil
+          nix shell --inputs-from . nixpkgs#qemu-user --command qemu-arm dist/kindil --version
       - uses: actions/upload-artifact@v4
-        if: matrix.kind == 'arm'
+        if: matrix.package == 'kindil-device'
         with:
           name: kindil-arm
           path: dist/kindil

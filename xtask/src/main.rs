@@ -20,12 +20,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
-    /// fmt --check, clippy, and every test suite
+    /// lint, then test
     Check,
+    /// fmt --check, clippy, shellcheck
+    Lint,
     /// The test suites on the host
     Test,
     /// The formal models in verify/, and the tests' traces against them
-    Verify,
+    Verify {
+        /// One part alone (CI runs them in separate jobs)
+        #[arg(value_enum)]
+        part: Option<verify::Part>,
+    },
     /// The test suites on the ARM target under qemu-arm
     TestArm,
     /// dist/kindil: the static ARMv7 binary
@@ -82,8 +88,9 @@ fn main() -> anyhow::Result<()> {
     std::env::set_current_dir(&root)?;
     match Cli::parse().task {
         Task::Check => dev::check(),
+        Task::Lint => dev::lint(),
         Task::Test => dev::test(),
-        Task::Verify => verify::verify(),
+        Task::Verify { part } => verify::verify(part),
         Task::TestArm => dev::test_arm(),
         Task::Device => dev::device().map(drop),
         Task::Sim => dev::sim(),

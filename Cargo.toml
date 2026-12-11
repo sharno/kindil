@@ -89,6 +89,16 @@ slint-backend-kindle = { path = "vendor/slint-backend-kindle" }
 [patch."https://github.com/sharno/tawqit"]
 tawqit = { path = "crates/tawqit" }
 
+# Tests render whole pages (Miqat's renderer, Slint's software renderer,
+# font rasterising and shaping): unoptimised, Miqat's pixel tests alone took
+# 57 s on the host and 12 minutes under qemu-arm. Optimised dependencies and
+# Miqat bring them under 4 s; kindil's own code stays debuggable.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.miqat]
+opt-level = 2
+
 [profile.release]
 # Speed over size: the binary is a few MB either way, and page turns matter more.
 opt-level = 3
