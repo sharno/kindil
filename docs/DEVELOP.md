@@ -61,8 +61,11 @@ tests that need a suspend: run it while something holds kindil awake (an
 SSH session, or a loopback `nc 127.0.0.1 22`), or kindil's own naps will
 move the alarm.
 
-`release` checks the release's signature, bundles it with the launcher
-files from its tag and waits for the Kindle; there the release installs
+`release` first asks GitHub (with `GH_TOKEN`, if set) whether the tag's
+commit passed CI and its Release run, waiting while they still run, and
+stops if either didn't pass or is missing. It then checks the release's
+signature, bundles it with the launcher files from its tag and waits for
+the Kindle; there the release installs
 itself (`kindil install`, src/install.rs) and rolls back, launcher files
 and all, unless it is the version running, with its Wi-Fi joined, and stays
 so for a minute. The files go in place while kindil runs, then kindil is
