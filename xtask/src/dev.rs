@@ -24,18 +24,37 @@ fn output(command: &mut Command) -> anyhow::Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
+/// Cargo, without what `cargo run` set for xtask itself: build scripts (ring's)
+/// declare `rerun-if-env-changed` on `CARGO_MANIFEST_DIR`, `CARGO_PKG_NAME`
+/// and the like, so with xtask's values they rebuild, and then rebuild
+/// again for a plain `cargo`, from ring up to every crate of the workspace.
 pub(crate) fn cargo() -> Command {
-    Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| from_cargo_run(name))
+        .for_each(|name| {
+            command.env_remove(name);
+        });
+    command
 }
 
+/// The variables `cargo run` sets for the program it runs, `CARGO` aside.
+fn from_cargo_run(name: &str) -> bool {
+    name.starts_with("CARGO_PKG_")
+        || name.starts_with("CARGO_MANIFEST_")
+        || matches!(
+            name,
+            "CARGO_CRATE_NAME" | "CARGO_BIN_NAME" | "CARGO_PRIMARY_PACKAGE"
+        )
+}
+
+/// Every test suite of the workspace: cargo-nextest runs each test in its
+/// own process, every suite at once, and the doctests follow (nextest
+/// doesn't run them).
 pub fn test() -> anyhow::Result<()> {
-    run(cargo().args(["test", "--workspace", "--locked"]))?;
-    // The shims that hand over to the launcher.
-    run(Command::new("shellcheck").args([
-        "kindle/extensions/kindil/bin/start.sh",
-        "kindle/extensions/kindil/bin/boot.sh",
-        "kindle/extensions/kindil/boot/install.sh",
-    ]))
+    run(cargo().args(["nextest", "run", "--workspace", "--locked"]))?;
+    run(cargo().args(["test", "--doc", "--workspace", "--locked"]))
 }
 
 /// docs/state-machines.md from the statum machines' graphs: the app's
@@ -51,6 +70,13 @@ pub fn state_machines() -> anyhow::Result<()> {
 }
 
 pub fn check() -> anyhow::Result<()> {
+    lint()?;
+    test()
+}
+
+/// fmt --check, clippy on every target with the Kindle backend, and the
+/// shims that hand over to the launcher.
+pub fn lint() -> anyhow::Result<()> {
     run(cargo().args(["fmt", "--all", "--check"]))?;
     run(cargo().args([
         "clippy",
@@ -63,7 +89,11 @@ pub fn check() -> anyhow::Result<()> {
         "-D",
         "warnings",
     ]))?;
-    test()
+    run(Command::new("shellcheck").args([
+        "kindle/extensions/kindil/bin/start.sh",
+        "kindle/extensions/kindil/bin/boot.sh",
+        "kindle/extensions/kindil/boot/install.sh",
+    ]))
 }
 
 pub fn fmt() -> anyhow::Result<()> {
@@ -173,21 +203,75 @@ pub fn device() -> anyhow::Result<PathBuf> {
     Ok(binary)
 }
 
+/// How the ARMv7 test binaries run here.
+#[derive(Clone, Copy, Debug)]
+enum ArmRunner {
+    /// The CPU runs 32-bit ARM itself: an ARM Linux, or an AArch64 one
+    /// with AArch32 at EL0 (GitHub's arm64 runners).
+    Native,
+    /// User-mode emulation, from any other Linux.
+    Qemu,
+}
+
+const ARM_RUNNER_VAR: &str = "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER";
+
+/// An arm64 kernel refuses the 32-bit personality unless every CPU can run
+/// AArch32 at EL0, so `setarch linux32` answers exactly that.
+fn arm_runner() -> ArmRunner {
+    let aarch32 = || {
+        Command::new("setarch")
+            .args(["linux32", "true"])
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    match std::env::consts::ARCH {
+        "arm" => ArmRunner::Native,
+        "aarch64" if cfg!(target_os = "linux") && aarch32() => ArmRunner::Native,
+        _ => ArmRunner::Qemu,
+    }
+}
+
 pub fn test_arm() -> anyhow::Result<()> {
     let cc = arm_linker()?;
-    run(arm_cargo(&cc)
-        .env(
-            "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER",
-            "qemu-arm",
-        )
-        .args(["test", "--locked", "--workspace", "--target", TARGET])
-        // They run on the computer the Kindle is plugged into, never on it.
+    let runner = arm_runner();
+    println!("ARM tests: {runner:?}");
+    let with_runner = |command: &mut Command| {
+        match runner {
+            ArmRunner::Native => command.env_remove(ARM_RUNNER_VAR),
+            ArmRunner::Qemu => command.env(ARM_RUNNER_VAR, "qemu-arm"),
+        };
+    };
+    // They run on the computer the Kindle is plugged into, never on it.
+    let host_only = [
+        "--exclude",
+        "kindil-installer",
+        "--exclude",
+        "kindil-installer-gui",
+    ];
+    let mut tests = arm_cargo(&cc);
+    with_runner(&mut tests);
+    run(tests
         .args([
-            "--exclude",
-            "kindil-installer",
-            "--exclude",
-            "kindil-installer-gui",
-        ]))
+            "nextest",
+            "run",
+            "--locked",
+            "--workspace",
+            "--target",
+            TARGET,
+        ])
+        .args(host_only))?;
+    let mut doctests = arm_cargo(&cc);
+    with_runner(&mut doctests);
+    run(doctests
+        .args([
+            "test",
+            "--doc",
+            "--locked",
+            "--workspace",
+            "--target",
+            TARGET,
+        ])
+        .args(host_only))
 }
 
 pub fn sim() -> anyhow::Result<()> {
@@ -350,6 +434,26 @@ pub fn shell_quote(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_gets_none_of_xtasks_own_variables() {
+        assert!(from_cargo_run("CARGO_MANIFEST_DIR"));
+        assert!(from_cargo_run("CARGO_PKG_VERSION_MAJOR"));
+        assert!(from_cargo_run("CARGO_PRIMARY_PACKAGE"));
+        assert!(!from_cargo_run("CARGO"));
+        assert!(!from_cargo_run("CARGO_HOME"));
+        assert!(!from_cargo_run(
+            "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER"
+        ));
+        let removed: Vec<_> = cargo()
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        // The test runs under cargo, which sets them.
+        assert!(removed.contains(&"CARGO_MANIFEST_DIR".to_owned()));
+        assert!(removed.iter().all(|name| from_cargo_run(name)));
+    }
 
     #[test]
     fn quotes_only_what_needs_it() {

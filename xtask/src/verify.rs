@@ -4,6 +4,7 @@
 use anyhow::{bail, Context};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// What a configuration is expected to say.
@@ -66,7 +67,16 @@ fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-pub fn verify() -> anyhow::Result<()> {
+/// A part of `verify`.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Part {
+    /// Every configuration of every model
+    Models,
+    /// The traces the tests record, against the models
+    Traces,
+}
+
+pub fn verify(part: Option<Part>) -> anyhow::Result<()> {
     if !installed() {
         println!(
             "everystate isn't installed: skipping the formal models \
@@ -74,29 +84,104 @@ pub fn verify() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    models()?;
-    conformance()
+    match part {
+        Some(Part::Models) => models(),
+        Some(Part::Traces) => conformance(),
+        // One after the other: beside the traces' checks the models took
+        // twice as long on CI's four cores.
+        None => models().and_then(|()| conformance()),
+    }
 }
 
+/// `f` over `items` on up to `threads` threads, the results in `items`' order.
+fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.clamp(1, items.len().max(1)))
+            .map(|_| {
+                scope.spawn(|| {
+                    std::iter::from_fn(|| {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        items.get(at).map(|item| (at, f(item)))
+                    })
+                    .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a verify worker panicked"))
+            .collect()
+    });
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// One everystate run of a configuration.
+struct Run {
+    json: String,
+    took: f64,
+}
+
+fn check(module: &str, cfg: &str, workers: bool) -> anyhow::Result<Run> {
+    let mut command = Command::new("everystate");
+    command.current_dir("verify").arg("-json");
+    if workers {
+        command.args(["-workers", "auto"]);
+    }
+    command.args(["-config", &format!("{cfg}.cfg"), &format!("{module}.tla")]);
+    let since = Instant::now();
+    let out = command.output().context("running everystate")?;
+    let json = String::from_utf8_lossy(&out.stdout);
+    Ok(Run {
+        json: json.lines().last().unwrap_or_default().to_owned(),
+        took: since.elapsed().as_secs_f64(),
+    })
+}
+
+/// Liveness is checked on one thread, so each liveness configuration runs
+/// beside the others, and the safety ones, on every core, one after another
+/// beside them: the slowest liveness check is the whole wait.
 fn models() -> anyhow::Result<()> {
+    let liveness: Vec<bool> = CHECKS
+        .iter()
+        .map(|(_, cfg, _)| {
+            std::fs::read_to_string(format!("verify/{cfg}.cfg"))
+                .map(|text| text.contains("PROPERTIES"))
+        })
+        .collect::<Result<_, _>>()?;
+    let indices =
+        |live: bool| -> Vec<usize> { (0..CHECKS.len()).filter(|&i| liveness[i] == live).collect() };
+    let groups: Vec<Vec<usize>> = indices(true)
+        .into_iter()
+        .map(|i| vec![i])
+        .chain([indices(false)])
+        .collect();
+    let mut runs: Vec<(usize, anyhow::Result<Run>)> = par_map(&groups, groups.len(), |group| {
+        group
+            .iter()
+            .map(|&i| {
+                let (module, cfg, _) = CHECKS[i];
+                (i, check(module, cfg, !liveness[i]))
+            })
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    runs.sort_by_key(|(i, _)| *i);
     let mut wrong = Vec::new();
-    for &(module, cfg, expect) in CHECKS {
-        let text = std::fs::read_to_string(format!("verify/{cfg}.cfg"))?;
-        let mut command = Command::new("everystate");
-        command.current_dir("verify").arg("-json");
-        // Liveness is checked on one thread; safety on every core.
-        if !text.contains("PROPERTIES") {
-            command.args(["-workers", "auto"]);
-        }
-        command.args(["-config", &format!("{cfg}.cfg"), &format!("{module}.tla")]);
-        let since = Instant::now();
-        let out = command.output().context("running everystate")?;
-        let json = String::from_utf8_lossy(&out.stdout);
-        let json = json.lines().last().unwrap_or_default();
+    for (i, run) in runs {
+        let (module, cfg, expect) = CHECKS[i];
+        let Run { json, took } = run?;
+        let json = json.as_str();
         let status = field(json, "status").unwrap_or("?");
         let distinct = field(json, "distinct").unwrap_or("?");
         let name = field(json, "name").unwrap_or("a liveness property");
-        let took = since.elapsed().as_secs_f64();
         let verdict = match (status, expect) {
             ("ok", Expect::Holds) => "holds".to_string(),
             ("ok", Expect::Fails(finding)) => {
@@ -133,22 +218,22 @@ fn conformance() -> anyhow::Result<()> {
     let traces = Path::new(TRACES);
     let _ = std::fs::remove_dir_all(traces);
     let dir = std::fs::canonicalize(".")?.join(traces);
-    for target in [["--lib", "trace::"], ["--test", "slint_ui"]] {
-        crate::dev::run(
-            crate::dev::cargo()
-                .env("KINDIL_TRACE", &dir)
-                .args(["test", "--locked", "-p", "kindil", "--quiet"])
-                .args(target),
-        )?;
-    }
+    // The build `cargo xtask test` made (nextest's: plain `cargo test`
+    // rebuilt ring and up on Linux). A trace file is named after its test.
+    crate::dev::run(
+        crate::dev::cargo()
+            .env("KINDIL_TRACE", &dir)
+            .args(["nextest", "run", "--locked", "--workspace", "-E"])
+            .arg("package(kindil) & (test(/^trace::/) | binary(slint_ui))"),
+    )?;
     let mut files: Vec<_> = std::fs::read_dir(traces)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
         .collect();
     files.sort();
     ensure_some(&files)?;
-    let mut wrong = Vec::new();
-    for file in &files {
+    // Each conform is one thread: as many at once as there are cores.
+    let runs = par_map(&files, cores(), |file| -> anyhow::Result<_> {
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         let (cfg, hidden) = if name.starts_with("trace.random") {
             ("SleepOpen.cfg", "1")
@@ -163,12 +248,14 @@ fn conformance() -> anyhow::Result<()> {
             .args(["-config", cfg, "Sleep.tla"])
             .output()
             .context("running everystate conform")?;
+        Ok((name.into_owned(), cfg, since.elapsed().as_secs_f64(), out))
+    });
+    let mut wrong = Vec::new();
+    for run in runs {
+        let (name, cfg, took, out) = run?;
         let said = String::from_utf8_lossy(&out.stdout);
         let first = said.lines().next().unwrap_or_default();
-        println!(
-            "conform {cfg:15} {:6.1} s  {name}: {first}",
-            since.elapsed().as_secs_f64()
-        );
+        println!("conform {cfg:15} {took:6.1} s  {name}: {first}");
         if !out.status.success() {
             wrong.push(format!("{name}:\n{said}"));
         }
@@ -200,6 +287,18 @@ mod tests {
         assert_eq!(field(json, "name"), Some("TypeOK"));
         assert_eq!(field(json, "distinct"), Some("4"));
         assert_eq!(field(json, "missing"), None);
+    }
+
+    #[test]
+    fn par_map_keeps_the_order_of_its_items() {
+        let items: Vec<u32> = (0..50).collect();
+        for threads in [0, 1, 3, 64] {
+            assert_eq!(
+                par_map(&items, threads, |n| n * 2),
+                (0..50).map(|n| n * 2).collect::<Vec<_>>()
+            );
+        }
+        assert!(par_map(&[] as &[u32], 4, |n| *n).is_empty());
     }
 
     #[test]

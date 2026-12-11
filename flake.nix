@@ -6,12 +6,16 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Builds the dependencies in a derivation of their own, keyed on the
+    # Cargo files alone: a change to kindil's code rebuilds kindil, not them.
+    crane.url = "github:ipetkov/crane";
   };
   outputs =
     {
       self,
       nixpkgs,
       rust-overlay,
+      crane,
     }:
     let
       systems = [
@@ -39,6 +43,7 @@
             cargo = rust;
             rustc = rust;
           };
+          craneLib = (crane.mkLib pkgs).overrideToolchain (_: rust);
           linker = pkgs.runCommand "kindil-arm-musl-linker" { } ''
             mkdir -p $out/bin
             cat > $out/bin/armv7l-unknown-linux-gnueabihf-gcc <<'EOF'
@@ -108,46 +113,73 @@
             dontFixup = true;
             meta.license = pkgs.lib.licenses.bsd3;
           };
+          # The packages don't run the tests: `cargo xtask test`, `test-arm`
+          # and `verify` do, in CI's jobs (docs/DEVELOP.md, "CI").
           common = {
             pname = "kindil";
-            version = "0.4.0";
-            src = pkgs.lib.cleanSource ./.;
-            cargoLock.lockFile = ./Cargo.lock;
+            # Not lib.cleanSource: the flake's source is git's files already.
+            src = ./.;
+            strictDeps = true;
+            doCheck = false;
             meta.license = pkgs.lib.licenses.mit;
           };
-          host = platform.buildRustPackage common;
-          device = platform.buildRustPackage (
+          host = craneLib.buildPackage (
             common
             // {
-              pname = "kindil-device";
-              # The native buildRustPackage hook always adds its host --target.
-              # Adding another target builds BOTH and applies the ARM linker to
-              # the native executable too. Select only the prebuilt ARM target.
-              buildPhase = ''
-                runHook preBuild
+              cargoArtifacts = craneLib.buildDepsOnly (
+                common
+                // {
+                  # The release build's dependencies alone, not `cargo check`'s too.
+                  buildPhaseCargoCommand = "cargo build --locked --release";
+                }
+              );
+            }
+          );
+          deviceCommon = common // {
+            pname = "kindil-device";
+            RUSTFLAGS = "-C linker=${linker}/bin/armv7l-unknown-linux-gnueabihf-gcc -C target-feature=+crt-static -C link-self-contained=no";
+            CC_armv7_unknown_linux_musleabihf = "${linker}/bin/armv7l-unknown-linux-gnueabihf-gcc";
+            preBuild = ''
+              # Nix's sandbox HOME is intentionally unwritable. Zig needs a
+              # writable cache for its musl/CRT artifacts as well as ring C.
+              export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global-cache"
+              export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
+            '';
+          };
+          # The three builds the device binary takes. With the dependencies
+          # alone (crane's dummy sources) each builds its dependencies: the
+          # SSH server's for size, the launcher's and kindil's for speed.
+          sshdBuild = "cargo build --locked --profile sshd --target ${target} --package sshd";
+          launcherBuild = "cargo build --locked --release --target ${target} --package launcher";
+          kindilBuild = "cargo build --locked --release --target ${target} --features kindle";
+          device = craneLib.buildPackage (
+            deviceCommon
+            // {
+              cargoArtifacts = craneLib.buildDepsOnly (
+                deviceCommon
+                // {
+                  buildPhaseCargoCommand = ''
+                    ${sshdBuild}
+                    ${launcherBuild}
+                    ${kindilBuild}
+                  '';
+                }
+              );
+              buildPhaseCargoCommand = ''
                 # kindil carries its SSH server (sshd/, src/ssh.rs), built for size,
-                cargo build --locked --offline --profile sshd --target ${target} --package sshd --jobs "$NIX_BUILD_CORES"
+                ${sshdBuild}
                 export KINDIL_SSHD="$PWD/target/${target}/sshd/kindil-sshd"
                 # and its launcher (launcher/, src/launcher.rs).
-                cargo build --locked --offline --release --target ${target} --package launcher --jobs "$NIX_BUILD_CORES"
+                ${launcherBuild}
                 export KINDIL_LAUNCHER="$PWD/target/${target}/release/launcher"
-                cargo build --locked --offline --release --target ${target} --features kindle --jobs "$NIX_BUILD_CORES"
-                runHook postBuild
+                ${kindilBuild}
               '';
-              RUSTFLAGS = "-C linker=${linker}/bin/armv7l-unknown-linux-gnueabihf-gcc -C target-feature=+crt-static -C link-self-contained=no";
-              CC_armv7_unknown_linux_musleabihf = "${linker}/bin/armv7l-unknown-linux-gnueabihf-gcc";
               KINDIL_WPA_SUPPLICANT = "${wpaSupplicant}/bin/wpa_supplicant";
-              preBuild = ''
-                # Nix's sandbox HOME is intentionally unwritable. Zig needs a
-                # writable cache for its musl/CRT artifacts as well as ring C.
-                export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global-cache"
-                export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
-              '';
-              doCheck = false;
               # Cargo's release profile strips the ARM binary; do not run a
               # host-only strip tool on it during native stdenv fixup.
               dontStrip = true;
-              installPhase = ''
+              doNotPostBuildInstallCargoBinaries = true;
+              installPhaseCommand = ''
                 mkdir -p $out/bin
                 install -m755 target/${target}/release/kindil $out/bin/kindil
               '';
@@ -174,15 +206,16 @@
                 pkgs.binutils
                 pkgs.pkg-config
                 pkgs.shellcheck
+                pkgs.cargo-nextest
                 everystate
               ]
               # qemu-arm, user-mode emulation, is Linux only: macOS's qemu
               # has system emulators alone, so ARM tests run on Linux.
-              ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.qemu;
+              ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.qemu-user;
               CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER = "${linker}/bin/armv7l-unknown-linux-gnueabihf-gcc";
             }
             // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-              CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER = "${pkgs.qemu}/bin/qemu-arm";
+              CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER = "${pkgs.qemu-user}/bin/qemu-arm";
             }
           );
           formatter = pkgs.nixfmt-tree;

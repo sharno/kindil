@@ -12,9 +12,9 @@ nix develop
 
 cargo xtask sim       # every screen → dist/sim/*.png, simulated device
 cargo xtask desktop   # interactive window, simulated device
-cargo xtask check     # fmt, clippy, every test suite
+cargo xtask check     # lint (fmt, clippy, shellcheck), then test (every suite, by cargo-nextest)
 cargo xtask verify    # the formal models, and the tests' traces against them
-cargo xtask test-arm  # tests on ARM under qemu-arm
+cargo xtask test-arm  # tests on ARM: natively where the CPU runs AArch32, else under qemu-arm
 ```
 
 The dashboard engine, Miqat, is its own project
@@ -130,9 +130,11 @@ events: sleeping, dozing and the battery, the launcher's session and update
 trial, and start at boot. [everystate](https://github.com/mattzcarey/everystate)
 (a TLA+ model checker in Rust, TLC's language and output; in the dev shell)
 checks every reachable state of each, and checks recorded runs of the code
-against the model. `cargo xtask verify` runs it all, in about three
-minutes, and CI runs it after `cargo xtask check`; without everystate it
-says so and skips.
+against the model. `cargo xtask verify` runs it all, in a minute or two (the
+liveness configurations, each on one thread, side by side; the traces'
+checks side by side); `verify models` and `verify traces` run one part, as
+CI's jobs do;
+without everystate it says so and skips.
 
 | Model | What it holds | Configurations |
 |---|---|---|
@@ -307,11 +309,51 @@ What it doesn't cover, of what kindil touches:
 | Wi-Fi security, kindil's own WPA2 offload (`/var/local/kindil/wifi`) | Only the open `Kindle-QEMU` network: no WPA, no signal changes |
 | Real time and battery life | QEMU's clock follows the computer's; nothing measures power |
 
+## CI
+
+`.github/workflows/ci.yml` runs six jobs side by side on every push to
+main and every pull request (not on a change to Markdown or `docs/` alone);
+the run takes as long as the slowest. Every test and every model
+configuration runs, at full size, on every push.
+
+| Job | Runner | What it runs |
+|---|---|---|
+| `lint` | ubuntu-latest | `nix flake check --no-build`, `cargo xtask lint` |
+| `host` | ubuntu-latest | `cargo xtask test`, `cargo xtask verify traces` |
+| `models` | ubuntu-24.04-arm | `cargo xtask verify models`, on a runner of its own: the liveness checks (one thread each) run side by side, about 2 minutes |
+| `arm` | ubuntu-24.04-arm | `cargo xtask test-arm`: most of GitHub's arm64 runners run ARMv7 binaries natively (AArch32 at EL0), the suite in under a minute; on one that can't, xtask finds so (`setarch linux32`) and uses qemu-arm, about 4.5 minutes |
+| `package (kindil)` | ubuntu-latest | `nix build .#kindil`: the flake's host package |
+| `package (kindil-device)` | ubuntu-latest | `nix build .#kindil-device`, its `--version` under qemu-arm, and the binary as the `kindil-arm` artifact |
+
+What each job keeps between runs, in GitHub's Actions cache:
+
+- **The Nix store**, as one archive
+  ([cache-nix-action](https://github.com/nix-community/cache-nix-action)):
+  the dev shell's (toolchain, everystate, Zig) per runner kind, keyed on
+  `flake.nix` and `flake.lock`; each package job's, keyed on those and the
+  Cargo files too. The flake builds its packages with
+  [crane](https://github.com/ipetkov/crane): the dependencies are a
+  derivation of their own (`kindil-deps`, `kindil-device-deps`) whose
+  inputs are the Cargo files alone, so a push that leaves them alone builds
+  kindil's own crates only. A newer archive replaces the older one.
+- **Cargo's target directory and registry**
+  ([rust-cache](https://github.com/Swatinem/rust-cache)) per job, keyed on
+  `Cargo.lock` and the flake's `rustc` (the job puts the dev shell's on
+  `PATH` first). It is saved only when its key is new: bump `prefix-key` to
+  replace caches that hold stale builds.
+
+The dev profile optimises dependencies and Miqat (`Cargo.toml`): unoptimised,
+the pixel tests alone took minutes, under qemu-arm a quarter of an hour.
+
+The Release workflow doesn't build: it waits for CI's run of the tagged
+commit (starting one if CI skipped that commit), and signs and attaches
+that run's `kindil-arm`, the binary every job passed with.
+
 ## Releasing
 
 To release: bump `version` in `Cargo.toml`, commit, then publish a GitHub
-release tagged `vX.Y.Z`. The Release workflow builds, signs and attaches
-`kindil` and `kindil.minisig`. The signing key is the `MINISIGN_SECRET_KEY`
+release tagged `vX.Y.Z`. The Release workflow signs CI's device binary for
+that commit and attaches `kindil` and `kindil.minisig`. The signing key is the `MINISIGN_SECRET_KEY`
 repository secret.
 
 ## Validation
